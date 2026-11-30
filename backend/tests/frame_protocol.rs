@@ -145,6 +145,16 @@ fn retry_input_kind_is_a_payload_free_control_event() {
 }
 
 #[test]
+fn apply_input_kind_carries_size_and_scale_together() {
+    // connLen | connectionId | kind 5 | width | height | scale (big endian)
+    let parsed = frame::parse_input(&[1, b'c', 5, 0x07, 0x80, 0x04, 0x38, 0x00, 0x96]).unwrap();
+    assert_eq!(parsed.connection_id, "c");
+    assert_eq!(parsed.event, frame::InputKind::ApplySize { width: 1920, height: 1080, scale: 150 });
+    assert!(frame::parse_input(&[1, b'c', 5, 0x07, 0x80, 0x04, 0x38]).is_err());
+    assert!(frame::parse_input(&[1, b'c', 10, 0x00, 0x96]).is_err());
+}
+
+#[test]
 fn garbage_input_is_rejected_not_panic() {
     assert!(frame::parse_input(&[]).is_err());
     assert!(frame::parse_input(&[9]).is_err()); // connLen says 9 but no id
@@ -169,4 +179,5 @@ fn channels_and_events_are_named() {
     assert_eq!(frame::INPUT_CHANNEL, "input");
     assert_eq!(frame::STATUS_EVENT, "rdp/status");
     assert_eq!(frame::DESKTOP_EVENT, "rdp/desktop");
+    assert_eq!(frame::LATENCY_EVENT, "rdp/latency");
 }

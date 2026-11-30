@@ -3,7 +3,7 @@
   "manifest_version": 1,
   "id": "io.github.caizong10.rdp",
   "name": "RDP Remote Desktop",
-  "version": "0.2.8",
+  "version": "0.2.9",
   "publisher": "caizong10",
   "description": "RDP remote desktop connections inside DBX, powered by a Rust (IronRDP) sidecar.",
   "icon": "assets/plugin.svg",
@@ -105,6 +105,35 @@
           "binding": "config"
         },
         {
+          "key": "desktop_scale",
+          "label": "Remote scale",
+          "type": "select",
+          "default": "150",
+          "options": [
+            {
+              "label": "100%",
+              "value": "100"
+            },
+            {
+              "label": "125%",
+              "value": "125"
+            },
+            {
+              "label": "150%",
+              "value": "150"
+            },
+            {
+              "label": "175%",
+              "value": "175"
+            },
+            {
+              "label": "200%",
+              "value": "200"
+            }
+          ],
+          "binding": "config"
+        },
+        {
           "key": "resize_mode",
           "label": "Resolution mode",
           "type": "select",
@@ -125,7 +154,7 @@
           "key": "width",
           "label": "Width (px)",
           "type": "number",
-          "default": 1280,
+          "default": 1920,
           "binding": "config",
           "visible_when": {
             "field": "resize_mode",
@@ -138,7 +167,7 @@
           "key": "height",
           "label": "Height (px)",
           "type": "number",
-          "default": 800,
+          "default": 1080,
           "binding": "config",
           "visible_when": {
             "field": "resize_mode",
@@ -200,6 +229,9 @@
             "color_depth": {
               "label": "色彩深度"
             },
+            "desktop_scale": {
+              "label": "远程缩放"
+            },
             "resize_mode": {
               "label": "分辨率模式"
             },
@@ -248,6 +280,9 @@
             },
             "color_depth": {
               "label": "Color depth"
+            },
+            "desktop_scale": {
+              "label": "Remote scale"
             },
             "resize_mode": {
               "label": "Resolution mode"

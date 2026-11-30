@@ -69,6 +69,9 @@ describe("manifest contract (fact sheet §3/§4)", () => {
       expect(f?.type).toBe("number");
       expect(f?.visible_when).toEqual({ field: "resize_mode", one_of: ["fixed"] });
     }
+    expect(field("width")?.default).toBe(1920);
+    expect(field("height")?.default).toBe(1080);
+    expect(field("desktop_scale")?.default).toBe("150");
     const depth = field("color_depth");
     expect(depth?.default).toBe("32");
     expect(depth?.binding).toBe("config");

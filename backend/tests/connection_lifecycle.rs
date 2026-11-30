@@ -133,6 +133,23 @@ fn connect_records_session_and_is_idempotent() {
 }
 
 #[test]
+fn connects_multiple_servers_simultaneously() {
+    let instance = plugin();
+    let first = instance.dispatch("connection/connect", params()).unwrap();
+    let mut other = params();
+    other["connection"]["id"] = json!("conn-2");
+    other["connection"]["host"] = json!("192.0.2.11");
+    other["runtime"]["port"] = json!(53891u64);
+    let second = instance.dispatch("connection/connect", other).unwrap();
+    assert_eq!(first["success"], json!(true));
+    assert_eq!(second["success"], json!(true));
+    assert_eq!(instance.session_count(), 2, "both servers stay connected");
+    // Closing one workbench must not tear down the other session.
+    instance.dispatch("connection/disconnect", params()).unwrap();
+    assert_eq!(instance.session_count(), 1);
+}
+
+#[test]
 fn disconnect_is_idempotent() {
     let instance = plugin();
     instance.dispatch("connection/connect", params()).unwrap();

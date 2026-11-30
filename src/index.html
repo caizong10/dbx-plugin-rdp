@@ -9,7 +9,13 @@
   <body>
     <main id="app">
       <header class="bar">
-        <span class="eyebrow" id="eyebrow">DBX RDP Workbench</span>
+        <div class="brand">
+          <span class="eyebrow" id="eyebrow">DBX RDP Workbench</span>
+          <span class="latency" id="latency" hidden title="Latency">
+            <span class="latency-dot"></span>
+            <span id="latency-value">—</span>
+          </span>
+        </div>
         <div class="tools">
           <label class="pick">
             <span id="res-label">Resolution</span>
@@ -20,7 +26,7 @@
             <select id="scale">
               <option value="1">100%</option>
               <option value="1.25">125%</option>
-              <option value="1.5">150%</option>
+              <option value="1.5" selected>150%</option>
               <option value="1.75">175%</option>
               <option value="2">200%</option>
             </select>

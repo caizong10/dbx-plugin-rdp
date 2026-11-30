@@ -8,6 +8,7 @@ import {
   PTR_DOWN,
   PTR_MOVE,
   acceptFrame,
+  applySizePacket,
   initialSizePacket,
   keyPacket,
   mousePacket,
@@ -163,6 +164,13 @@ describe("input encoders", () => {
     const query = decodeHead(sessionReadyPacket("c1"));
     expect(query.kind).toBe(9);
     expect(query.body.length).toBe(0);
+  });
+
+  it("apply packet carries size and scale together in kind 5", () => {
+    const { id, kind, body } = decodeHead(applySizePacket("c1", 1920, 1080, 150));
+    expect(id).toBe("c1");
+    expect(kind).toBe(5);
+    expect([...body]).toEqual([0x07, 0x80, 0x04, 0x38, 0x00, 0x96]);
   });
 
   it("input channel name matches the sidecar contract", () => {

@@ -33,7 +33,12 @@ fn main() -> std::io::Result<()> {
     let metadata = PluginMetadata::new("io.github.caizong10.rdp", env!("CARGO_PKG_VERSION"))
         .with_capability("connections")
         .with_capability("binaryInput");
+    // Several remote desktops share this process: keep enough workers that a
+    // concurrent handshake (up to a few seconds each) never delays input
+    // routing for the sessions that are already connected.
     PluginServer::new(metadata, RdpPlugin::with_engine(engine))
         .transport(PluginTransport::Framed)
+        .worker_threads(8)
+        .work_queue_capacity(512)
         .serve()
 }

@@ -12,12 +12,13 @@
 
 use std::io::Write as _;
 use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use dbx_plugin_sdk::PluginEmitter;
+use ironrdp_pdu::rdp::capability_sets::client_codecs_capabilities;
 use serde_json::Value;
 
 use crate::endpoint;
@@ -35,8 +36,8 @@ pub fn install_crypto_provider() {
 pub enum SessionCommand {
     Input(InputKind),
     Resize { width: u16, height: u16 },
-    /// User pressed Apply: reconnect immediately at this desktop size.
-    ApplySize { width: u16, height: u16 },
+    /// User pressed Apply. Initial automatic sizing leaves scale unchanged.
+    ApplySize { width: u16, height: u16, scale: Option<u16> },
 }
 
 /// Everything needed to (re)open a session. Owned by the supervisor thread.
@@ -58,6 +59,12 @@ struct SessionParams {
     height: AtomicU16,
     /// 0 = none, 1 = a dynamic resize is pending server acknowledgment.
     resize_pending: AtomicU8,
+    /// Remote DPI scale in percent (150 = 150%), negotiated at handshake.
+    scale: AtomicU16,
+    /// Serializes frame writes for this session only. A stopped pump must not
+    /// overtake its successor, but separate sessions must never wait on each
+    /// other's frame writes (that stalled every other remote desktop).
+    frame_gate: Arc<std::sync::Mutex<()>>,
     /// Clipboard backend -> session loop command queue (survives reconnects;
     /// every open_session builds a fresh TextClipboard on this sender).
     clip_tx: mpsc::SyncSender<crate::clipboard::ClipCommand>,
@@ -118,6 +125,8 @@ impl ConnectEngine for IronRdpEngine {
             width: AtomicU16::new(config_u64(connection, "width").unwrap_or(1920) as u16),
             height: AtomicU16::new(config_u64(connection, "height").unwrap_or(1080) as u16),
             resize_pending: AtomicU8::new(0),
+            scale: AtomicU16::new(requested_scale(connection)),
+            frame_gate: Arc::new(std::sync::Mutex::new(())),
             clip_tx,
             remote_text_format: Arc::new(AtomicU32::new(0)),
             remote_file_format: Arc::new(AtomicU32::new(0)),
@@ -157,6 +166,7 @@ fn open_session(
 
     let width = params.width.load(Ordering::Relaxed);
     let height = params.height.load(Ordering::Relaxed);
+    let scale = params.scale.load(Ordering::Relaxed);
 
     let addr = (params.dial_host.as_str(), params.dial_port)
         .to_socket_addrs()
@@ -185,6 +195,7 @@ fn open_session(
         width,
         height,
         params.color_depth,
+        scale,
     );
     let mut connector = ironrdp_connector::ClientConnector::new(config, client_addr);
     connector = connector.with_static_channel(ironrdp_dvc::DrdynvcClient::new().with_dynamic_channel(
@@ -285,7 +296,7 @@ fn open_session(
     let resize_ack = params.resize_pending.swap(0, Ordering::Relaxed) == 1;
     let compression = format!("{:?}", connection_result.compression_type).to_lowercase();
     tracing::info!(
-        "RDP handshake complete: security=NLA/TLS peer={peer_addr} desktop={negotiated_width}x{negotiated_height} requested_color_depth={} actual_color_depth=unknown decoded_pixel_format=RGBA32 compression={compression} cert_fingerprint={fingerprint_display}",
+        "RDP handshake complete: security=NLA/TLS peer={peer_addr} desktop={negotiated_width}x{negotiated_height} desktop_scale={scale}% requested_color_depth={} actual_color_depth=unknown decoded_pixel_format=RGBA32 compression={compression} cert_fingerprint={fingerprint_display}",
         params.color_depth
     );
 
@@ -313,6 +324,7 @@ fn open_session(
                 "connectionId": params.connection_id,
                 "width": negotiated_width,
                 "height": negotiated_height,
+                "desktopScale": scale,
                 "generation": generation,
                 "resizeAck": resize_ack,
                 "requestedColorDepth": params.color_depth,
@@ -440,6 +452,9 @@ fn session_supervisor(
     // reported as "connecting" instead of a scary "reconnecting (attempt 1)".
     let mut user_initiated = false;
     let mut next: Option<(UpgradedFramed, ironrdp_connector::ConnectionResult)> = Some((framed, result));
+    // Network latency badge: a TCP handshake probe to the same endpoint while
+    // the supervisor lives. Dropped (and stopped) when the session ends.
+    let _latency = spawn_latency_probe(&emitter, &params);
 
     loop {
         let (mut framed, result) = match next.take() {
@@ -534,28 +549,47 @@ fn session_supervisor(
 /// queue exceeds its byte budget, replace the pending updates with a complete
 /// framebuffer snapshot. A snapshot may exceed the normal queue budget; this
 /// bounds recovery memory by one desktop rather than losing pixels permanently.
-const FRAME_QUEUE_BYTES: usize = 24 * 1024 * 1024;
-
-// Serialize frame writes across pump generations. A stopped pump waiting for
-// this gate rechecks its stop flag before writing, so it cannot overtake a new
-// pump. An already-started write must finish before the new pump can write.
-static FRAME_WRITE_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+// One 1080p RGBA screen plus headroom: a smaller cap turned every full-screen
+// refresh into an extra snapshot encode on top of the tiles just queued.
+const FRAME_QUEUE_BYTES: usize = 12 * 1024 * 1024;
 
 pub struct FramePump {
     state: Arc<PumpState>,
 }
 
 struct PumpState {
-    queue: std::sync::Mutex<(std::collections::VecDeque<Vec<u8>>, usize)>,
+    queue: std::sync::Mutex<(std::collections::VecDeque<Vec<u8>>, usize, bool)>,
     cvar: std::sync::Condvar,
     stop: std::sync::atomic::AtomicBool,
 }
 
+impl PumpState {
+    fn pop(&self) -> Option<Vec<u8>> {
+        let mut guard = self.queue.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        while guard.0.is_empty() && !self.stop.load(Ordering::Relaxed) {
+            guard = self.cvar.wait(guard).unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+        if self.stop.load(Ordering::Relaxed) {
+            return None;
+        }
+        let frame = guard.0.pop_front().expect("non-empty");
+        guard.1 -= frame.len();
+        if guard.0.is_empty() {
+            guard.2 = false;
+        }
+        Some(frame)
+    }
+}
+
 impl FramePump {
-    fn spawn(emitter: PluginEmitter, generation: Arc<AtomicU64>) -> Self {
+    fn spawn(
+        emitter: PluginEmitter,
+        generation: Arc<AtomicU64>,
+        gate: Arc<std::sync::Mutex<()>>,
+    ) -> Self {
         let current_generation = generation.load(Ordering::SeqCst);
         let state = Arc::new(PumpState {
-            queue: std::sync::Mutex::new((std::collections::VecDeque::new(), 0usize)),
+            queue: std::sync::Mutex::new((std::collections::VecDeque::new(), 0usize, false)),
             cvar: std::sync::Condvar::new(),
             stop: std::sync::atomic::AtomicBool::new(false),
         });
@@ -563,22 +597,8 @@ impl FramePump {
         let _ = std::thread::Builder::new()
             .name("dbx-rdp-frame-pump".to_string())
             .spawn(move || loop {
-                let frame = {
-                    let mut guard = pump_state
-                        .queue
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    while guard.0.is_empty() && !pump_state.stop.load(Ordering::Relaxed) {
-                        guard = pump_state.cvar.wait(guard).unwrap_or_else(|poisoned| poisoned.into_inner());
-                    }
-                    if pump_state.stop.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    let frame = guard.0.pop_front().expect("non-empty");
-                    guard.1 -= frame.len();
-                    frame
-                };
-                let _gate = FRAME_WRITE_GATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                let Some(frame) = pump_state.pop() else { return; };
+                let _gate = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 if pump_state.stop.load(Ordering::SeqCst)
                     || generation.load(Ordering::SeqCst) != current_generation
                 {
@@ -600,7 +620,11 @@ impl FramePump {
             .queue
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if guard.1.saturating_add(bytes.len()) > FRAME_QUEUE_BYTES {
+        // While a snapshot is in flight its tiles were already encoded; any
+        // later update is newer and MUST stay queued after it. Dropping those
+        // left the regions that changed during the send permanently black
+        // (the server never sends them again).
+        if !guard.2 && guard.1.saturating_add(bytes.len()) > FRAME_QUEUE_BYTES {
             return false;
         }
         guard.1 += bytes.len();
@@ -612,7 +636,11 @@ impl FramePump {
 
     fn replace_with_snapshot(&self, frames: Vec<Vec<u8>>) {
         let mut guard = self.state.queue.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.2 {
+            return; // Never restart a partially sent snapshot from the top.
+        }
         guard.1 = frames.iter().map(Vec::len).sum();
+        guard.2 = !frames.is_empty();
         guard.0 = frames.into();
         drop(guard);
         self.state.cvar.notify_one();
@@ -626,6 +654,68 @@ impl Drop for FramePump {
         // Not joined: if the pump is parked writing a full host pipe, waiting
         // would hang session teardown. The thread exits on the next iteration.
     }
+}
+
+/// Stops the latency probe thread when the session supervisor exits.
+struct LatencyProbe {
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for LatencyProbe {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Measure the endpoint's network round-trip time with a plain TCP handshake
+/// every few seconds (SYN/SYN-ACK is one RTT). The probe never carries data
+/// and closes immediately; it only feeds the workbench latency badge, so a
+/// failed probe reports "unknown" instead of touching the RDP session.
+fn spawn_latency_probe(
+    emitter: &Option<PluginEmitter>,
+    params: &Arc<SessionParams>,
+) -> Option<LatencyProbe> {
+    let emitter = emitter.clone()?;
+    let host = params.dial_host.clone();
+    let port = params.dial_port;
+    let connection_id = params.connection_id.clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_thread = Arc::clone(&stop);
+    std::thread::Builder::new()
+        .name(format!("dbx-rdp-latency-{connection_id}"))
+        .spawn(move || {
+            let addr = (host.as_str(), port)
+                .to_socket_addrs()
+                .ok()
+                .and_then(|mut addrs| addrs.next());
+            loop {
+                let rtt_ms = addr.and_then(|addr| {
+                    let started = Instant::now();
+                    TcpStream::connect_timeout(&addr, Duration::from_millis(1500))
+                        .ok()
+                        .map(|stream| {
+                            drop(stream);
+                            started.elapsed().as_millis() as u64
+                        })
+                });
+                let payload = serde_json::json!({
+                    "connectionId": connection_id,
+                    "rttMs": rtt_ms,
+                });
+                if emitter.event(frame::LATENCY_EVENT, payload).is_err() {
+                    return;
+                }
+                // 3 s cadence, sliced so a session teardown is noticed fast.
+                for _ in 0..30 {
+                    if stop_thread.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+        })
+        .ok()
+        .map(|_| LatencyProbe { stop })
 }
 
 fn emit_status(emitter: &Option<PluginEmitter>, params: &SessionParams, state: &str, attempt: Option<u32>) {
@@ -709,13 +799,21 @@ fn run_active_session(
     // Decouple frame delivery from this thread so a burst of graphics updates
     // (fast scrolling) can never block socket reads or input handling.
     let generation = params.frame_generation.load(Ordering::SeqCst) as u32;
-    let pump = emitter.map(|emitter| FramePump::spawn(emitter.clone(), Arc::clone(&params.frame_generation)));
+    let pump = emitter.map(|emitter| {
+        FramePump::spawn(
+            emitter.clone(),
+            Arc::clone(&params.frame_generation),
+            Arc::clone(&params.frame_gate),
+        )
+    });
 
     let activation_factory = connection_result.activation_factory.clone();
     let mut seq_counter: u32 = 0;
-    if let Some(pump) = &pump {
-        emit_full_frame(pump, params, &image, seq_counter, generation);
-    }
+    // Dirty rects are collected and flushed at most ~30x/s. A remote animation
+    // repaints continuously; sending every update immediately saturated the
+    // host pipe with two sessions, and each click's echo queued behind it.
+    let mut pending_rects: Vec<(u16, u16, u16, u16)> = Vec::new();
+    let mut last_paint = Instant::now();
     // Lazily (re)built: a transient arboard failure must not disable clipboard
     // sync for the whole session lifetime.
     let mut clipboard: Option<arboard::Clipboard> = None;
@@ -878,8 +976,22 @@ fn run_active_session(
                         }
                     }
                 }
-                SessionCommand::ApplySize { width, height } => {
+                SessionCommand::ApplySize { width, height, scale } => {
                     let requested = (*width, *height);
+                    params.width.store(*width, Ordering::Relaxed);
+                    params.height.store(*height, Ordering::Relaxed);
+                    if let Some(percent) = (*scale).map(|percent| percent.clamp(100, 500)) {
+                        if percent != params.scale.load(Ordering::Relaxed) {
+                            // Size and DPI are saved before one fresh handshake;
+                            // no later command in this batch can be lost.
+                            params.scale.store(percent, Ordering::Relaxed);
+                            tracing::info!("remote scale change to {percent}%; reopening session");
+                            if let Some(emitter) = emitter {
+                                let _ = emitter.event(frame::STATUS_EVENT, frame::status_payload(&params.connection_id, "resizing", Some(serde_json::json!({"scale": percent}))));
+                            }
+                            return SessionEnd::ApplySize;
+                        }
+                    }
                     if requested == (image.width(), image.height()) && apply_pending.is_none() {
                         if let Some(emitter) = emitter {
                             let _ = emitter.event(frame::DESKTOP_EVENT, serde_json::json!({
@@ -890,8 +1002,6 @@ fn run_active_session(
                         index += 1;
                         continue;
                     }
-                    params.width.store(*width, Ordering::Relaxed);
-                    params.height.store(*height, Ordering::Relaxed);
                     params.resize_pending.store(1, Ordering::Relaxed);
                     if let Some(emitter) = emitter {
                         let _ = emitter.event(frame::STATUS_EVENT, frame::status_payload(&params.connection_id, "resizing", None));
@@ -1411,7 +1521,16 @@ fn run_active_session(
             // do not pile up behind the window.
             while clip_watch_rx.try_recv().is_ok() {}
         }
-        if (clipboard_tick || watcher_failed || last_clip_poll.elapsed() >= Duration::from_millis(300))
+        // Windows has WM_CLIPBOARDUPDATE events, so the 300ms poll is only a
+        // fallback. Polling it always opened the clipboard twice a second on
+        // the input thread; with two sessions contending, the 5ms open retries
+        // stalled keystrokes.
+        let poll_interval = if cfg!(windows) && !watcher_failed {
+            Duration::from_secs(2)
+        } else {
+            Duration::from_millis(300)
+        };
+        if (clipboard_tick || watcher_failed || last_clip_poll.elapsed() >= poll_interval)
             && !in_quiet_window
         {
             read_local_clipboard(
@@ -1444,9 +1563,18 @@ fn run_active_session(
                         for output in outputs {
                             match output {
                                 ActiveStageOutput::GraphicsUpdate(rect) => {
-                                    if let Some(pump) = &pump {
-                                        seq_counter = seq_counter.wrapping_add(1);
-                                        emit_dirty_rect(pump, params, &image, &rect, seq_counter, generation);
+                                    if pump.is_some() {
+                                        // The framebuffer already holds this update, so
+                                        // encoding is deferred to the flush below.
+                                        let tile = (
+                                            rect.left,
+                                            rect.top,
+                                            rect.right.saturating_sub(rect.left).saturating_add(1),
+                                            rect.bottom.saturating_sub(rect.top).saturating_add(1),
+                                        );
+                                        if !pending_rects.iter().take(64).any(|queued| *queued == tile) {
+                                            pending_rects.push(tile);
+                                        }
                                     }
                                 }
                                 ActiveStageOutput::ResponseFrame(frame) => {
@@ -1472,6 +1600,7 @@ fn run_active_session(
                                                 desktop.0,
                                                 desktop.1,
                                             );
+                                            pending_rects.clear();
                                             params.width.store(desktop.0, Ordering::Relaxed);
                                             params.height.store(desktop.1, Ordering::Relaxed);
                                             let had_resize = params.resize_pending.swap(0, Ordering::Relaxed) == 1;
@@ -1489,10 +1618,6 @@ fn run_active_session(
                                                         "resizeAck": had_resize,
                                                     }),
                                                 );
-                                            }
-                                            if let Some(pump) = &pump {
-                                                seq_counter += 1;
-                                                emit_full_frame(pump, params, &image, seq_counter, generation);
                                             }
                                         }
                                         Err(error) if apply_pending.is_some() => {
@@ -1515,6 +1640,18 @@ fn run_active_session(
                     return SessionEnd::UserRequested;
                 }
                 return SessionEnd::Lost(format!("read failed: {e}"));
+            }
+        }
+
+        // ~30 fps paint cadence: bounds the bytes sent when a remote region is
+        // continuously repainted, without dropping any distinct rectangle.
+        if let Some(pump) = &pump {
+            if !pending_rects.is_empty() && last_paint.elapsed() >= Duration::from_millis(33) {
+                for tile in pending_rects.drain(..) {
+                    seq_counter = seq_counter.wrapping_add(1);
+                    emit_dirty_rect(pump, params, &image, tile, seq_counter, generation);
+                }
+                last_paint = Instant::now();
             }
         }
     }
@@ -1656,14 +1793,11 @@ fn emit_dirty_rect(
     pump: &FramePump,
     params: &SessionParams,
     image: &ironrdp_session::image::DecodedImage,
-    rect: &ironrdp_pdu::geometry::InclusiveRectangle,
+    rect: (u16, u16, u16, u16),
     seq: u32,
     generation: u32,
 ) {
-    let x = rect.left;
-    let y = rect.top;
-    let width = rect.right - rect.left + 1;
-    let height = rect.bottom - rect.top + 1;
+    let (x, y, width, height) = rect;
     let (dw, dh) = (image.width(), image.height());
     for tile in frame::tile_rect(dw, dh, (x, y, width, height)) {
         if let Some(bytes) = encode_tile(params, image, tile, seq, generation) {
@@ -1805,12 +1939,13 @@ fn build_config(
     width: u16,
     height: u16,
     color_depth: u8,
+    desktop_scale: u16,
 ) -> ironrdp_connector::Config {
     ironrdp_connector::Config {
         credentials: ironrdp_connector::Credentials::UsernamePassword { username, password },
         domain,
         desktop_size: ironrdp_connector::DesktopSize { width, height },
-        desktop_scale_factor: 0,
+        desktop_scale_factor: u32::from(desktop_scale),
         enable_tls: false,
         enable_credssp: true,
         client_build: 0,
@@ -1821,9 +1956,12 @@ fn build_config(
         keyboard_layout: 0,
         ime_file_name: String::new(),
         bitmap: Some(ironrdp_connector::BitmapConfig {
+            // RemoteFX tiles keep the picture crisp while cutting the wire
+            // traffic several times versus raw RDP6 bitmap updates. Keep the
+            // legacy bitmap path lossless: clarity over a few more bytes.
             lossy_compression: false,
             color_depth: u32::from(color_depth),
-            codecs: Default::default(),
+            codecs: client_codecs_capabilities(&[]).unwrap_or_default(),
         }),
         dig_product_id: String::new(),
         client_dir: "C:\\Windows\\System32\\mstscax.dll".to_owned(),
@@ -1978,6 +2116,14 @@ fn requested_color_depth(connection: &Value) -> Result<u8, ConnectFailure> {
     }
 }
 
+/// Remote DPI scale (percent). The manifest stores it as a select string.
+fn requested_scale(connection: &Value) -> u16 {
+    config_str(connection, "desktop_scale")
+        .and_then(|value| value.parse::<u16>().ok())
+        .filter(|value| (100..=500).contains(value))
+        .unwrap_or(150)
+}
+
 fn config_str(connection: &Value, key: &str) -> Option<String> {
     connection
         .get("external_config")
@@ -2017,11 +2163,31 @@ mod color_depth_tests {
         ] {
             let depth = requested_color_depth(&connection).ok().unwrap();
             assert_eq!(depth, expected);
-            let config = build_config("user".into(), "password".into(), None, 1280, 800, depth);
+            let config = build_config("user".into(), "password".into(), None, 1280, 800, depth, 125);
+            assert_eq!(config.desktop_scale_factor, 125);
             let bitmap = config.bitmap.unwrap();
             assert_eq!(bitmap.color_depth, u32::from(expected));
-            assert!(bitmap.codecs.0.is_empty(), "do not advertise unverified bitmap codecs");
+            assert!(
+                bitmap.codecs.0.iter().any(|codec| matches!(
+                    codec.property,
+                    ironrdp_pdu::rdp::capability_sets::CodecProperty::RemoteFx(_)
+                )),
+                "RemoteFX must be advertised to cut wire bandwidth"
+            );
             assert!(!bitmap.lossy_compression);
+        }
+    }
+
+    #[test]
+    fn remote_scale_defaults_to_150_and_accepts_manifest_values() {
+        for (connection, expected) in [
+            (json!({}), 150),
+            (json!({"external_config": {"desktop_scale": "125"}}), 125),
+            (json!({"external_config": {"desktop_scale": "200"}}), 200),
+            (json!({"external_config": {"desktop_scale": "42"}}), 150),
+            (json!({"external_config": {"desktop_scale": "abc"}}), 150),
+        ] {
+            assert_eq!(requested_scale(&connection), expected);
         }
     }
 
@@ -2029,5 +2195,42 @@ mod color_depth_tests {
     fn rejects_unsupported_color_depth() {
         let result = requested_color_depth(&json!({"external_config": {"color_depth": "8"}}));
         assert!(matches!(result, Err(ConnectFailure(message)) if message.contains("16, 24, or 32")));
+    }
+}
+
+#[cfg(test)]
+mod frame_pump_tests {
+    use super::*;
+
+    fn test_pump() -> FramePump {
+        FramePump {
+            state: Arc::new(PumpState {
+                queue: std::sync::Mutex::new((std::collections::VecDeque::new(), 0, false)),
+                cvar: std::sync::Condvar::new(),
+                stop: AtomicBool::new(false),
+            }),
+        }
+    }
+
+    #[test]
+    fn snapshot_recovery_cannot_restart_and_keeps_later_updates() {
+        let pump = test_pump();
+        pump.state.queue.lock().unwrap().1 = FRAME_QUEUE_BYTES;
+        assert!(!pump.push(vec![0]));
+
+        pump.replace_with_snapshot(vec![vec![1], vec![2], vec![3]]);
+        pump.replace_with_snapshot(vec![vec![9]]);
+        // Updates arriving after the snapshot encode are newer, so they stay
+        // queued behind it instead of being lost.
+        assert!(pump.push(vec![8]));
+        assert_eq!(pump.state.queue.lock().unwrap().0.len(), 4);
+
+        assert_eq!(pump.state.pop(), Some(vec![1]));
+        assert_eq!(pump.state.pop(), Some(vec![2]));
+        assert_eq!(pump.state.pop(), Some(vec![3]));
+        assert_eq!(pump.state.pop(), Some(vec![8]));
+        assert!(!pump.state.queue.lock().unwrap().2);
+        assert!(pump.push(vec![4]));
+        assert_eq!(pump.state.pop(), Some(vec![4]));
     }
 }

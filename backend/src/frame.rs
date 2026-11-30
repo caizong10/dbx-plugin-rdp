@@ -11,7 +11,7 @@
 //!     kind 2 = wheel  : isHorizontal u8 | rotation i16 | x u16 | y u16
 //!     kind 3 = resize : width u16 | height u16
 //!     kind 4 = unicode: flags u16 | code u16  (IME commits / pasted text)
-//!     kind 5 = apply  : width u16 | height u16  (apply this size)
+//!     kind 5 = apply  : width u16 | height u16 | scale u16 (remote DPI percent)
 //!     kind 6 = pull   : no payload (re-arm remote file pull)
 //!     kind 7 = retry  : no payload (retry an exhausted connection)
 //!     kind 8 = initial resize: width u16 | height u16 | sessionIdLen u8 | sessionId
@@ -21,6 +21,8 @@ pub const FRAME_CHANNEL: &str = "frame";
 pub const INPUT_CHANNEL: &str = "input";
 pub const STATUS_EVENT: &str = "rdp/status";
 pub const DESKTOP_EVENT: &str = "rdp/desktop";
+/// Measured endpoint round-trip time for the workbench latency badge.
+pub const LATENCY_EVENT: &str = "rdp/latency";
 
 pub const FORMAT_RGBA32: u8 = 0;
 
@@ -151,8 +153,8 @@ pub enum InputKind {
     Wheel { is_horizontal: bool, rotation: i16, x: u16, y: u16 },
     Resize { width: u16, height: u16 },
     Unicode { flags: u16, code: u16 },
-    /// User clicked Apply in the workbench: reconnect at this desktop size.
-    ApplySize { width: u16, height: u16 },
+    /// User clicked Apply in the workbench: apply desktop size and DPI together.
+    ApplySize { width: u16, height: u16, scale: u16 },
     /// User clicked the workbench's "pull remote files" button: re-run the
     /// deferred-offer arm + background pull so a folder copy whose server
     /// render arrived late can be fetched with one explicit click.
@@ -294,6 +296,7 @@ pub fn parse_input(data: &[u8]) -> Result<InputMessage, String> {
         5 => InputKind::ApplySize {
             width: read_u16(0)?,
             height: read_u16(2)?,
+            scale: read_u16(4)?,
         },
         6 => InputKind::PullFiles,
         7 => {

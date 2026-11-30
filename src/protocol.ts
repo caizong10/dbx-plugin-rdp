@@ -114,10 +114,10 @@ export function unicodePacket(connectionId: string, flags: number, code: number)
   return new Uint8Array(body);
 }
 
-export function applySizePacket(connectionId: string, width: number, height: number): Uint8Array {
+export function applySizePacket(connectionId: string, width: number, height: number, scale: number): Uint8Array {
   const body: number[] = [];
   pushId(body, connectionId);
-  body.push(5, ...u16(width), ...u16(height));
+  body.push(5, ...u16(width), ...u16(height), ...u16(scale));
   return new Uint8Array(body);
 }
 

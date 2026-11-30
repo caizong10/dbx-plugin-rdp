@@ -6,6 +6,12 @@
 
 # Local development scratch: real connection credentials live here.
 /.dbx-dev/
+
+# Trae workspace scratch (session notes, shared HTML packages) — never part of
+# the plugin source.
+/.trae/
+/.trae-html-share-packages/
+/.screenshots/
 /dbx-repository-signing-key.env
 .DS_Store
 *.log

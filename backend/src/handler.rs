@@ -541,14 +541,14 @@ impl RdpPlugin {
                     && (256..=8192).contains(&width) && (200..=8192).contains(&height)
                     && width % 4 == 0 && height % 4 == 0
                     && u32::from(width) * u32::from(height) <= 3840 * 2160;
-                let accepted = valid && registered.session.commands.send(SessionCommand::ApplySize { width, height }).is_ok();
+                let accepted = valid && registered.session.commands.send(SessionCommand::ApplySize { width, height, scale: None }).is_ok();
                 if accepted { registered.initial_resize_used = true; }
                 notification = Some(("initial-resize-result", json!({"sessionId": String::from_utf8_lossy(&session_id), "accepted": accepted})));
                 None
             }
-            InputKind::ApplySize { width, height } => {
+            InputKind::ApplySize { width, height, scale } => {
                 registered.initial_resize_used = true;
-                Some(SessionCommand::ApplySize { width, height })
+                Some(SessionCommand::ApplySize { width, height, scale: Some(scale) })
             }
             InputKind::Resize { width, height } => Some(SessionCommand::Resize { width, height }),
             other => Some(SessionCommand::Input(other)),

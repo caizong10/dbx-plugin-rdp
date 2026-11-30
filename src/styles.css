@@ -51,7 +51,35 @@ body {
   min-width: 0;
 }
 
-.scale-notice,
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+/* Live network latency: green / amber / red by round-trip time. */
+.latency {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--color-muted-foreground, #6b7280);
+  white-space: nowrap;
+}
+
+.latency[data-level="good"] { color: #16a34a; }
+.latency[data-level="warn"] { color: #d97706; }
+.latency[data-level="bad"] { color: #dc2626; }
+
+.latency-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
 .resize-diagnostics {
   color: var(--color-muted-foreground, #6b7280);
   font-size: 12px;

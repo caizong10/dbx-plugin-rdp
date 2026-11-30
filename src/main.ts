@@ -1,7 +1,6 @@
 import type { BinaryEnvelope, DbxPluginBridge } from "./dbx";
-import { AutoSizeDecision } from "./auto-size";
 import { RELEASE_FLAG, mapKey } from "./keymap";
-import { fitLayout, fitResolution, remotePoint } from "./layout";
+import { fitResolution, remotePoint } from "./layout";
 import {
   INPUT_CHANNEL,
   PTR_BUTTON1,
@@ -11,7 +10,6 @@ import {
   PTR_MOVE,
   acceptFrame,
   applySizePacket,
-  initialSizePacket,
   keyPacket,
   mousePacket,
   pullFilesPacket,
@@ -36,6 +34,8 @@ const resLabel = document.querySelector<HTMLSpanElement>("#res-label")!;
 const scaleSelect = document.querySelector<HTMLSelectElement>("#scale")!;
 const scaleLabel = document.querySelector<HTMLSpanElement>("#scale-label")!;
 const applyBtn = document.querySelector<HTMLButtonElement>("#apply")!;
+const latencyBadge = document.querySelector<HTMLSpanElement>("#latency")!;
+const latencyValue = document.querySelector<HTMLSpanElement>("#latency-value")!;
 
 const ctx2d = canvas.getContext("2d", { alpha: false })!;
 
@@ -50,15 +50,16 @@ const RESOLUTIONS = [
 const COPY: Record<"en" | "zh", Record<string, string>> = {
   en: {
     eyebrow: "DBX RDP Workbench",
+    latency: "Latency",
     res: "Resolution",
-    scale: "Scale",
+    scale: "Remote scale",
     apply: "Apply",
     fitWindow: "Fit window",
     retry: "Retry now",
     lost: "Connection lost — retry with the button",
     connecting: "Connecting…",
     connected: "Connected",
-    resizing: "Adjusting remote resolution…",
+    resizing: "Adjusting remote display…",
     resizeFailed: "Resolution change failed",
     resizeUnavailable: "The remote session did not accept the requested size",
     open: "Opening remote desktop…",
@@ -71,15 +72,16 @@ const COPY: Record<"en" | "zh", Record<string, string>> = {
   },
   zh: {
     eyebrow: "DBX RDP 工作台",
+    latency: "网络延迟",
     res: "分辨率",
-    scale: "缩放",
+    scale: "远程缩放",
     apply: "应用",
     fitWindow: "适应窗口",
     retry: "立即重试",
     lost: "连接已断开 — 可点击按钮重试",
     connecting: "正在连接…",
     connected: "已连接",
-    resizing: "正在调整远程分辨率…",
+    resizing: "正在调整远程分辨率与缩放…",
     resizeFailed: "调整分辨率失败",
     resizeUnavailable: "远程会话未接受请求的尺寸",
     open: "正在打开远程桌面…",
@@ -104,8 +106,11 @@ function t(key: string, args?: Record<string, string | number>): string {
 }
 
 let connectionId = "";
+let sessionId = "";
 let remoteWidth = 0;
 let remoteHeight = 0;
+// Remote DPI scale in percent, as negotiated by the backend session.
+let remoteScale = 150;
 let gotFrame = false;
 let frameGeneration = 0;
 
@@ -136,10 +141,18 @@ function applyFrame(envelope: BinaryEnvelope): void {
     imageBuffer.height = remoteHeight;
     canvas.width = remoteWidth;
     canvas.height = remoteHeight;
-    applyScale();
+    // CSS stretches the canvas over the whole workbench area: the remote
+    // desktop always fills the window, never letterboxed or cropped.
   }
   if (frame.x + frame.width > remoteWidth || frame.y + frame.height > remoteHeight) return;
-  const source = new ImageData(new Uint8ClampedArray(frame.pixels), frame.width, frame.height);
+  // Zero-copy view: copying multi-megabyte tiles on the main thread delayed
+  // input handling behind frame processing.
+  const pixels = new Uint8ClampedArray(
+    frame.pixels.buffer as ArrayBuffer,
+    frame.pixels.byteOffset,
+    frame.pixels.byteLength,
+  );
+  const source = new ImageData(pixels, frame.width, frame.height);
   imageCtx.putImageData(source, frame.x, frame.y);
   // Blit only the dirty region, batched to one paint per animation frame:
   // the canvas backing store is 1:1 with the remote desktop, so source and
@@ -150,7 +163,6 @@ function applyFrame(envelope: BinaryEnvelope): void {
     gotFrame = true;
     overlay.textContent = "";
     reconnectBar.hidden = true;
-    scheduleAutoSize();
   }
   updateDiagnostics();
 }
@@ -188,46 +200,11 @@ function drawRegion(x: number, y: number, width: number, height: number): void {
   ctx2d.drawImage(imageBuffer, x, y, width, height, x, y, width, height);
 }
 
-function drawToScreen(): void {
-  ctx2d.imageSmoothingEnabled = false;
-  ctx2d.clearRect(0, 0, canvas.width, canvas.height);
-  ctx2d.drawImage(imageBuffer, 0, 0, canvas.width, canvas.height);
-}
-
 function paintPlaceholder(): void {
   const styles = getComputedStyle(document.documentElement);
   ctx2d.fillStyle = styles.getPropertyValue("--color-background").trim() || "#ffffff";
   ctx2d.fillRect(0, 0, canvas.width, canvas.height);
 }
-
-// ---------------------------------------------------------------- view scale
-
-// Scale is local and capped at fit so the whole desktop remains visible.
-const scaleNotice = document.createElement("span");
-scaleNotice.className = "scale-notice";
-scaleNotice.setAttribute("role", "status");
-scaleNotice.hidden = true;
-scaleSelect.parentElement!.after(scaleNotice);
-function applyScale(): void {
-  const layout = fitLayout(
-    { width: canvasWrap.clientWidth, height: canvasWrap.clientHeight },
-    { width: remoteWidth || canvas.width, height: remoteHeight || canvas.height },
-    Number(scaleSelect.value),
-  );
-  if (!layout) return;
-  canvas.style.width = `${layout.width}px`;
-  canvas.style.height = `${layout.height}px`;
-  scaleNotice.hidden = !layout.limited;
-  scaleNotice.textContent = lang() === "zh" ? "放大受限：为完整显示已适应窗口" : "Zoom limited to fit the entire desktop";
-}
-
-scaleSelect.addEventListener("change", applyScale);
-window.addEventListener("dbx-plugin-env", applyScale);
-new ResizeObserver(() => {
-  applyScale();
-  scheduleAutoSize();
-  updateDiagnostics();
-}).observe(canvasWrap);
 
 // ---------------------------------------------------------------- input
 
@@ -475,6 +452,7 @@ function setStatus(state: string, message?: string, attempt?: number): void {
   const showReconnect = state === "reconnecting" || state === "retry-failed" || state === "retry-exhausted" || state === "connection-lost";
   reconnectBar.hidden = !showReconnect;
   if (showReconnect) {
+    setLatency(null);
     reconnectNote.textContent = (state === "retry-failed" || state === "retry-exhausted") && attempt
       ? `${t("lost")} (${attempt})`
       : t("lost");
@@ -510,50 +488,51 @@ function targetSize(): { width: number; height: number } {
   return { width, height };
 }
 
-// No repeated resize on later layout changes or framebuffer generations.
-let autoDecision = new AutoSizeDecision();
-let autoSessionId = "";
-let autoTimer: number | undefined;
-let autoEpoch = 0;
-let autoState = "waiting";
 const diagnostics = document.createElement("span");
 diagnostics.className = "resize-diagnostics";
 diagnostics.setAttribute("role", "status");
-scaleNotice.after(diagnostics);
+scaleSelect.parentElement!.after(diagnostics);
+
+let diagnosticsText = "";
 
 function updateDiagnostics(): void {
   const size = remoteWidth && remoteHeight ? `${remoteWidth}×${remoteHeight}` : "—";
   const dpr = Number.isFinite(window.devicePixelRatio) ? window.devicePixelRatio.toFixed(2) : "1.00";
   const label = lang() === "zh" ? "远程" : "Remote";
-  const states: Record<string, string> = lang() === "zh"
-    ? { waiting: "等待就绪", fixed: "固定尺寸", requested: "已申请", same: "尺寸匹配", unavailable: "自动协商不可用", manual: "手动设置" }
-    : { waiting: "waiting for readiness", fixed: "fixed size", requested: "requested", same: "size matches", unavailable: "automatic sizing unavailable", manual: "manual sizing" };
-  diagnostics.textContent = `${label}: ${size} · DPR ${dpr} · ${states[autoState] ?? states.waiting}`;
+  const scale = lang() === "zh" ? "缩放" : "scale";
+  const text = `${label}: ${size} · DPR ${dpr} · ${scale} ${remoteScale}%`;
+  // Called for every tile; writing identical text still invalidates layout.
+  if (text !== diagnosticsText) {
+    diagnosticsText = text;
+    diagnostics.textContent = text;
+  }
 }
 
-function scheduleAutoSize(): void {
-  if (autoTimer !== undefined) window.clearTimeout(autoTimer);
-  const epoch = autoEpoch;
-  autoTimer = window.setTimeout(() => {
-    autoTimer = undefined;
-    if (epoch !== autoEpoch || !gotFrame || !autoSessionId) return;
-    autoDecision.display();
-    const size = autoDecision.decide({ width: canvasWrap.clientWidth, height: canvasWrap.clientHeight }, window.devicePixelRatio, { width: remoteWidth, height: remoteHeight });
-    if (!size) return;
-    autoState = "requested";
-    updateDiagnostics();
-    send(initialSizePacket(connectionId, size.width, size.height, autoSessionId));
-  }, 300);
+// Latency badge: green ≤ 50 ms, amber ≤ 120 ms, red above.
+function setLatency(rttMs: number | null): void {
+  latencyBadge.hidden = false;
+  latencyBadge.dataset.level = rttMs === null ? "unknown" : rttMs <= 50 ? "good" : rttMs <= 120 ? "warn" : "bad";
+  latencyValue.textContent = rttMs === null ? "—" : `${rttMs} ms`;
+  latencyBadge.title = rttMs === null ? t("latency") : `${t("latency")}: ${rttMs} ms`;
 }
 
+// Both controls change the remote session itself: the desktop size through
+// DisplayControl and the DPI scale through a fresh handshake. The local
+// canvas always stretches whatever comes back over the whole window.
 function sendApply(): void {
   if (!connectionId) return;
-  autoDecision.userApplied();
-  autoState = "manual";
-  updateDiagnostics();
   const size = targetSize();
-  if (size.width !== remoteWidth || size.height !== remoteHeight) setStatus("resizing");
-  send(applySizePacket(connectionId, size.width, size.height));
+  const picked = Number(scaleSelect.value);
+  // The server may report a scale that has no matching option; keep the
+  // current remote scale instead of silently sending 0.
+  const scale = Number.isFinite(picked) && picked > 0 ? Math.round(picked * 100) : remoteScale;
+  const sizeChanged = size.width !== remoteWidth || size.height !== remoteHeight;
+  const scaleChanged = scale !== remoteScale;
+  if (sizeChanged || scaleChanged) {
+    setStatus("resizing");
+    send(applySizePacket(connectionId, size.width, size.height, scale));
+  }
+  updateDiagnostics();
 }
 
 applyBtn.addEventListener("click", sendApply);
@@ -564,7 +543,8 @@ retryBtn.addEventListener("click", () => {
 // ---------------------------------------------------------------- bootstrap
 
 function fillResolutionOptions(): void {
-  const current = resSelect.value || "fit";
+  // Default remote desktop: 1920×1080 at 150% DPI, stretched to the window.
+  const current = resSelect.value || "1920x1080";
   resSelect.replaceChildren();
   const fit = document.createElement("option");
   fit.value = "fit";
@@ -586,19 +566,10 @@ function applyEnv(): void {
   applyBtn.textContent = t("apply");
   retryBtn.textContent = t("retry");
   fillResolutionOptions();
+  if (!scaleSelect.value) scaleSelect.value = "1.5";
   setStatus(currentStatus.state, currentStatus.message, currentStatus.attempt);
   updateDiagnostics();
 }
-
-let resizeFrame = 0;
-window.addEventListener("resize", () => {
-  if (resizeFrame) return;
-  resizeFrame = requestAnimationFrame(() => {
-    resizeFrame = 0;
-    applyScale();
-    drawToScreen();
-  });
-});
 
 async function boot(): Promise<void> {
   if (!bridge) {
@@ -625,60 +596,49 @@ async function boot(): Promise<void> {
       wheelDelta = 0;
       wheelAxis = null;
       connectionId = next;
+      sessionId = "";
       frameGeneration = 0;
       remoteWidth = 0;
       remoteHeight = 0;
+      remoteScale = 150;
       gotFrame = false;
-      autoEpoch++;
-      autoDecision = new AutoSizeDecision();
-      autoSessionId = "";
-      autoState = "waiting";
+      latencyBadge.hidden = true;
       updateDiagnostics();
       setStatus("connecting");
       send(sessionReadyPacket(connectionId));
     }
   });
   const offEvent = bridge.onEvent(({ method, params }) => {
-    if (method !== "rdp/status" && method !== "rdp/desktop" && method !== "rdp/clipboard") return;
+    if (method !== "rdp/status" && method !== "rdp/desktop" && method !== "rdp/clipboard" && method !== "rdp/latency") return;
     const detail = (params ?? {}) as {
       connectionId?: string;
       state?: string;
       width?: number;
       height?: number;
+      desktopScale?: number;
       generation?: number;
       resizeAck?: boolean;
-      detail?: { attempt?: number; message?: string; generation?: number; resizeMode?: string; sessionId?: string; accepted?: boolean; reason?: string };
-      direction?: string;
+      rttMs?: number | null;
+      detail?: { attempt?: number; message?: string; generation?: number; sessionId?: string };
     };
     if (detail.connectionId && detail.connectionId !== connectionId) return;
-    if (method === "rdp/status" && ["session-ready", "session-unavailable", "initial-resize-result"].includes(detail.state ?? "") && detail.connectionId !== connectionId) return;
+    if (method === "rdp/latency") {
+      setLatency(typeof detail.rttMs === "number" ? detail.rttMs : null);
+      return;
+    }
     if (method === "rdp/status" && detail.state) {
-      if (!["session-ready", "session-unavailable", "initial-resize-result"].includes(detail.state)) {
+      if (detail.state !== "session-ready" && detail.state !== "session-unavailable") {
         setStatus(detail.state, detail.detail?.message, detail.detail?.attempt);
       }
-      if (detail.state === "session-ready" && detail.detail?.sessionId &&
-          (detail.detail.resizeMode === "dynamic" || detail.detail.resizeMode === "fixed")) {
-        if (autoSessionId !== detail.detail.sessionId) {
-          // Preserve an early manual apply and any first frame on initial ready.
-          // A later session reusing this connection id must wait for a new frame.
-          if (autoSessionId) {
-            autoEpoch++;
-            gotFrame = false;
-            frameGeneration = 0;
-            autoDecision = new AutoSizeDecision();
-          }
-          autoSessionId = detail.detail.sessionId;
-          autoDecision.sessionReady(detail.detail.resizeMode);
-          if (autoState !== "manual") autoState = detail.detail.resizeMode === "fixed" ? "fixed" : "waiting";
-          updateDiagnostics();
-          if (detail.detail.resizeMode === "dynamic" && gotFrame) scheduleAutoSize();
+      if (detail.state === "session-ready" && detail.detail?.sessionId) {
+        if (sessionId && sessionId !== detail.detail.sessionId) {
+          // A freshly reopened session (resize/scale change or reconnect)
+          // starts a new framebuffer generation; wait for its first frame.
+          gotFrame = false;
+          frameGeneration = 0;
+          imageCtx.clearRect(0, 0, imageBuffer.width, imageBuffer.height);
         }
-      } else if (detail.state === "session-unavailable") {
-        autoState = "unavailable";
-        updateDiagnostics();
-      } else if (detail.state === "initial-resize-result" && detail.detail?.sessionId === autoSessionId && autoState !== "manual") {
-        autoState = detail.detail.accepted ? "requested" : "unavailable";
-        updateDiagnostics();
+        sessionId = detail.detail.sessionId;
       }
     }
     if (method === "rdp/desktop") {
@@ -688,6 +648,14 @@ async function boot(): Promise<void> {
           gotFrame = false;
           imageCtx.clearRect(0, 0, imageBuffer.width, imageBuffer.height);
         }
+      }
+      if (typeof detail.desktopScale === "number" && detail.desktopScale > 0) {
+        remoteScale = detail.desktopScale;
+        const option = String(remoteScale / 100);
+        if (Array.from(scaleSelect.options).some((item) => item.value === option)) {
+          scaleSelect.value = option;
+        }
+        updateDiagnostics();
       }
       if (detail.resizeAck) setStatus("connected");
     }

@@ -1,19 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { fitLayout, fitResolution, MAX_FRAME_PIXELS, remotePoint } from "../src/layout";
+import { fitResolution, MAX_FRAME_PIXELS, remotePoint } from "../src/layout";
 
 describe("remote layout", () => {
-  it("fits the complete desktop and preserves aspect ratio", () => {
-    expect(fitLayout({ width: 1000, height: 700 }, { width: 1920, height: 1080 }, 2)).toEqual({
-      width: 1000,
-      height: 562.5,
-      limited: true,
-    });
-  });
-  it("does not let an enlarged request introduce scrollbars", () => {
-    const result = fitLayout({ width: 1000, height: 700 }, { width: 800, height: 600 }, 1.5)!;
-    expect(result.width).toBeLessThanOrEqual(1000);
-    expect(result.height).toBeLessThanOrEqual(700);
-  });
   it("uses device pixels in multiples accepted by the remote protocol", () => {
     expect(fitResolution({ width: 1000, height: 700 }, 1.5)).toEqual({ width: 1500, height: 1052 });
   });

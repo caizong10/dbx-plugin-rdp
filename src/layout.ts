@@ -1,14 +1,6 @@
 export interface Size { width: number; height: number }
 export interface Rect extends Size { left: number; top: number }
 
-/** Fit the entire remote desktop, preserving its aspect ratio. */
-export function fitLayout(view: Size, remote: Size, requestedScale: number): (Size & { limited: boolean }) | null {
-  if (![view.width, view.height, remote.width, remote.height].every((n) => Number.isFinite(n) && n > 0)) return null;
-  const requested = Number.isFinite(requestedScale) && requestedScale > 0 ? requestedScale : 1;
-  const factor = Math.min(view.width / remote.width, view.height / remote.height) * Math.min(1, requested);
-  return { width: Math.min(view.width, remote.width * factor), height: Math.min(view.height, remote.height * factor), limited: requested > 1 };
-}
-
 // Bound framebuffer allocation even on large, high-DPI displays.
 export const MAX_FRAME_PIXELS = 3840 * 2160;
 
