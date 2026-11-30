@@ -38,12 +38,11 @@ jobs:
             target: windows-x64
           - os: ubuntu-latest
             target: linux-x64
-          # macos-15-intel is GitHub's current Intel runner label; the older
-          # macos-13 image is being retired and its jobs can sit queued
-          # indefinitely. macos-14 is Apple Silicon.
+          # macOS 14 arm64 images were retired; `macos-15` is the current
+          # Apple Silicon label, and `macos-15-intel` the current Intel one.
           - os: macos-15-intel
             target: darwin-x64
-          - os: macos-14
+          - os: macos-15
             target: darwin-arm64
     steps:
       - uses: actions/checkout@v4

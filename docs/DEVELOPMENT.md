@@ -54,7 +54,7 @@ lock file"；而日常 `cargo build` / `dbx-plugin dev` 又会把它抹掉。所
 | `windows-x64` | windows-latest | |
 | `linux-x64` | ubuntu-latest | 剪贴板走 X11（`x11rb`）；Wayland 下依赖 XWayland |
 | `darwin-x64` | macos-15-intel | Intel |
-| `darwin-arm64` | macos-14 | Apple Silicon |
+| `darwin-arm64` | macos-15 | Apple Silicon |
 
 四个目标都在 CI 里跑完整测试与打包（见下）。
 
