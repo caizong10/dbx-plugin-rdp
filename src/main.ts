@@ -114,8 +114,14 @@ let remoteScale = 150;
 let gotFrame = false;
 let frameGeneration = 0;
 
-// Off-screen copy of the remote framebuffer; the visible canvas scales it.
-const imageBuffer = document.createElement("canvas");
+// Off-screen copy of the remote framebuffer. OffscreenCanvas avoids the
+// DOM-bound canvas backing-store — `putImageData` + `drawImage` both skip
+// DOM synchronization and blit directly between GPU buffers. Falls back to
+// an in-DOM canvas when the environment doesn't support OffscreenCanvas.
+const imageBuffer: HTMLCanvasElement | OffscreenCanvas =
+  typeof OffscreenCanvas !== "undefined"
+    ? new OffscreenCanvas(1, 1)
+    : document.createElement("canvas");
 const imageCtx = imageBuffer.getContext("2d")!;
 
 // Released buttons bookkeeping so a blur cannot leave the remote stuck.

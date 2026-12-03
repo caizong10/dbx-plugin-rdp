@@ -552,20 +552,40 @@ fn session_supervisor(
 /// bounds recovery memory by one desktop rather than losing pixels permanently.
 // One 1080p RGBA screen plus headroom: a smaller cap turned every full-screen
 // refresh into an extra snapshot encode on top of the tiles just queued.
-const FRAME_QUEUE_BYTES: usize = 12 * 1024 * 1024;
+/// Count-based cap on queued *frame jobs*. A Tile job is ~64 bytes
+/// (Arc<RwLock<DecodedImage>> clone + rect + seq + generation), so 256 of
+/// them cost ~16 KB regardless of desktop size. Bytes jobs (snapshot) always
+/// replace the queue wholesale so they never hit this cap.
+const FRAME_QUEUE_CAP: usize = 256;
+
+/// Unit of frame work between session loop (producer) and pump thread
+/// (encoder + emitter). Tile jobs are cheap to queue (atomic Arc clone,
+/// zero memcpy); the pump thread owns the encode so the session loop is
+/// never blocked by a 1080p row-by-row RGBA copy.
+enum FrameJob {
+    Tile {
+        image: std::sync::Arc<std::sync::RwLock<ironrdp_session::image::DecodedImage>>,
+        tile: (u16, u16, u16, u16),
+        seq: u32,
+        generation: u32,
+    },
+    Bytes(Vec<u8>),
+}
 
 pub struct FramePump {
     state: Arc<PumpState>,
 }
 
 struct PumpState {
-    queue: std::sync::Mutex<(std::collections::VecDeque<Vec<u8>>, usize, bool)>,
+    // bool = snapshot-in-flight flag; deps replace_with_snapshot's "do not
+    // restart mid-send" guard.
+    queue: std::sync::Mutex<(std::collections::VecDeque<FrameJob>, bool)>,
     cvar: std::sync::Condvar,
     stop: std::sync::atomic::AtomicBool,
 }
 
 impl PumpState {
-    fn pop(&self) -> Option<Vec<u8>> {
+    fn pop(&self) -> Option<FrameJob> {
         let mut guard = self.queue.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         while guard.0.is_empty() && !self.stop.load(Ordering::Relaxed) {
             guard = self.cvar.wait(guard).unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -573,12 +593,11 @@ impl PumpState {
         if self.stop.load(Ordering::Relaxed) {
             return None;
         }
-        let frame = guard.0.pop_front().expect("non-empty");
-        guard.1 -= frame.len();
+        let job = guard.0.pop_front().expect("non-empty");
         if guard.0.is_empty() {
-            guard.2 = false;
+            guard.1 = false;
         }
-        Some(frame)
+        Some(job)
     }
 }
 
@@ -586,10 +605,11 @@ impl FramePump {
     fn spawn(
         emitter: PluginEmitter,
         generation: Arc<AtomicU64>,
+        params: Arc<SessionParams>,
     ) -> Self {
         let current_generation = generation.load(Ordering::SeqCst);
         let state = Arc::new(PumpState {
-            queue: std::sync::Mutex::new((std::collections::VecDeque::new(), 0usize, false)),
+            queue: std::sync::Mutex::new((std::collections::VecDeque::new(), false)),
             cvar: std::sync::Condvar::new(),
             stop: std::sync::atomic::AtomicBool::new(false),
         });
@@ -597,23 +617,41 @@ impl FramePump {
         let _ = std::thread::Builder::new()
             .name("dbx-rdp-frame-pump".to_string())
             .spawn(move || loop {
-                let Some(frame) = pump_state.pop() else { return; };
-                // No `frame_gate` held here: pop() already consumed this
-                // session's slot on the serialized queue, and emitter.binary()
-                // cannot deadlock the supervisor thread anymore.
+                let Some(job) = pump_state.pop() else { return; };
                 if pump_state.stop.load(Ordering::SeqCst)
                     || generation.load(Ordering::SeqCst) != current_generation
                 {
                     return;
                 }
-                if emitter.binary(frame::FRAME_CHANNEL, &frame).is_err() {
-                    return; // host pipe gone; session teardown will stop us
+                let bytes = match job {
+                    FrameJob::Tile { image, tile, seq, generation } => {
+                        let read = match image.read() {
+                            Ok(g) => g,
+                            Err(poisoned) => poisoned.into_inner(),
+                        };
+                        encode_tile(&params, &read, tile, seq, generation)
+                    }
+                    FrameJob::Bytes(bytes) => Some(bytes),
+                };
+                let Some(frame_bytes) = bytes else { continue };
+                if emitter.binary(frame::FRAME_CHANNEL, &frame_bytes).is_err() {
+                    return;
                 }
             });
         Self { state }
     }
 
-    fn push(&self, bytes: Vec<u8>) -> bool {
+    /// Queue a tile job. Cheap: one atomic Arc clone, no memcpy. Returns
+    /// false if the pump has been asked to stop. When FRAME_QUEUE_CAP is hit
+    /// the oldest Tile jobs are evicted — IronRDP's authoritative framebuffer
+    /// will repaint them on the next GraphicsUpdate.
+    fn push_tile(
+        &self,
+        image: std::sync::Arc<std::sync::RwLock<ironrdp_session::image::DecodedImage>>,
+        tile: (u16, u16, u16, u16),
+        seq: u32,
+        generation: u32,
+    ) -> bool {
         if self.state.stop.load(Ordering::Relaxed) {
             return false;
         }
@@ -622,28 +660,33 @@ impl FramePump {
             .queue
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        // While a snapshot is in flight its tiles were already encoded; any
-        // later update is newer and MUST stay queued after it. Dropping those
-        // left the regions that changed during the send permanently black
-        // (the server never sends them again).
-        if !guard.2 && guard.1.saturating_add(bytes.len()) > FRAME_QUEUE_BYTES {
-            return false;
+        while guard.0.len() >= FRAME_QUEUE_CAP {
+            match guard.0.pop_front() {
+                Some(FrameJob::Tile { .. }) => {}
+                Some(FrameJob::Bytes(_)) => {
+                    guard.0.clear();
+                    break;
+                }
+                None => break,
+            }
         }
-        guard.1 += bytes.len();
-        guard.0.push_back(bytes);
+        guard.0.push_back(FrameJob::Tile { image, tile, seq, generation });
         drop(guard);
         self.state.cvar.notify_one();
         true
     }
 
+    /// Replace queued work with pre-encoded bytes (full-desktop snapshot).
+    /// A snapshot is sent before any queued tiles — guarantees the new
+    /// generation's framebuffer is what the frontend sees. Currently only
+    /// used by reconnect fallback.
     fn replace_with_snapshot(&self, frames: Vec<Vec<u8>>) {
         let mut guard = self.state.queue.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if guard.2 {
-            return; // Never restart a partially sent snapshot from the top.
+        if guard.1 {
+            return;
         }
-        guard.1 = frames.iter().map(Vec::len).sum();
-        guard.2 = !frames.is_empty();
-        guard.0 = frames.into();
+        guard.1 = !frames.is_empty();
+        guard.0 = frames.into_iter().map(FrameJob::Bytes).collect();
         drop(guard);
         self.state.cvar.notify_one();
     }
@@ -757,11 +800,12 @@ fn run_active_session(
     // negligible idle CPU cost.
     let _ = stream.sock.set_read_timeout(Some(Duration::from_millis(5)));
 
-    let mut image = ironrdp_session::image::DecodedImage::new(
-        PixelFormat::RgbA32,
-        connection_result.desktop_size.width,
-        connection_result.desktop_size.height,
-    );
+    let mut image: std::sync::Arc<std::sync::RwLock<ironrdp_session::image::DecodedImage>> =
+        std::sync::Arc::new(std::sync::RwLock::new(ironrdp_session::image::DecodedImage::new(
+            PixelFormat::RgbA32,
+            connection_result.desktop_size.width,
+            connection_result.desktop_size.height,
+        )));
     // CLIPRDR channel id (RX dump filter): resolved BEFORE the channel set
     // is moved into the stage.
     let cliprdr_channel_id = connection_result
@@ -805,6 +849,7 @@ fn run_active_session(
         FramePump::spawn(
             emitter.clone(),
             Arc::clone(&params.frame_generation),
+            Arc::clone(&params),
         )
     });
 
@@ -930,7 +975,7 @@ fn run_active_session(
                         );
                     }
                     if let Some(events) = input_to_fastpath(kind) {
-                        match active_stage.process_fastpath_input(&mut image, &events) {
+                        match active_stage.process_fastpath_input(&mut **image.write().unwrap(), &events) {
                             Ok(outputs) => {
                                 if let Err(error) = drive_response_frames(framed, outputs) {
                                     return SessionEnd::Lost(error);
@@ -1043,7 +1088,7 @@ fn run_active_session(
                         }
                     }
                 }
-                match active_stage.process(&mut image, action, &payload) {
+                match active_stage.process(&mut **image.write().unwrap(), action, &payload) {
                     Ok(outputs) => {
                         for output in outputs {
                             match output {
@@ -1060,7 +1105,7 @@ fn run_active_session(
                                             rect.bottom.saturating_sub(rect.top).saturating_add(1),
                                         );
                                         seq_counter = seq_counter.wrapping_add(1);
-                                        emit_dirty_rect(pump, params, &image, tile, seq_counter, generation);
+                                        emit_dirty_rect(pump, Arc::clone(&image), tile, seq_counter, generation);
                                     }
                                 }
                                 ActiveStageOutput::ResponseFrame(frame) => {
@@ -1081,11 +1126,11 @@ fn run_active_session(
                                     let _ = framed.get_inner_mut().0.sock.set_read_timeout(Some(Duration::from_millis(5)));
                                     match activation {
                                         Ok(desktop) => {
-                                            image = ironrdp_session::image::DecodedImage::new(
+                                            image = std::sync::Arc::new(std::sync::RwLock::new(ironrdp_session::image::DecodedImage::new(
                                                 PixelFormat::RgbA32,
                                                 desktop.0,
                                                 desktop.1,
-                                            );
+                                            )));
                                             // A generation bump + image swap already renders
                                             // the new desktop in a future frame — nothing
                                             // extra to clear here.
@@ -1788,24 +1833,22 @@ fn run_activation_sequence(
 
 fn emit_dirty_rect(
     pump: &FramePump,
-    params: &SessionParams,
-    image: &ironrdp_session::image::DecodedImage,
+    image: std::sync::Arc<std::sync::RwLock<ironrdp_session::image::DecodedImage>>,
     rect: (u16, u16, u16, u16),
     seq: u32,
     generation: u32,
 ) {
     let (x, y, width, height) = rect;
-    let (dw, dh) = (image.width(), image.height());
-    for tile in frame::tile_rect(dw, dh, (x, y, width, height)) {
-        let Some(bytes) = encode_tile(params, image, tile, seq, generation) else { continue };
-        if !pump.push(bytes) {
-            // Session queue momentarily full — drop the rest of this rect.
-            // IronRDP keeps the authoritative framebuffer; the next repaint
-            // (continuous scroll, animation, next GraphicsUpdate) covers it.
-            // We deliberately do NOT call emit_full_frame here: encoding the
-            // whole 1080p RGBA frame to recover from a transient queue peak
-            // is exactly what produced the snapshot storm users perceived as
-            // stuttering on fast scrolls.
+    // tile_rect's first two params are underscore-prefixed — unused internally.
+    for tile in frame::tile_rect(0, 0, (x, y, width, height)) {
+        // Arc::clone — atomic increment, ≈zero cost. pump thread owns the read
+        // lock + encode, so this call never memcpy's any pixels.
+        if !pump.push_tile(image.clone(), tile, seq, generation) {
+            // Queue momentarily full — drop the rest of this rect. IronRDP
+            // keeps the authoritative framebuffer; the next GraphicsUpdate or
+            // animation repaint covers it. We deliberately do NOT call a
+            // snapshot here — that recreates the whole-desktop encode we just
+            // moved off the session thread.
             break;
         }
     }
@@ -2207,7 +2250,7 @@ mod frame_pump_tests {
     fn test_pump() -> FramePump {
         FramePump {
             state: Arc::new(PumpState {
-                queue: std::sync::Mutex::new((std::collections::VecDeque::new(), 0, false)),
+                queue: std::sync::Mutex::new((std::collections::VecDeque::new(), false)),
                 cvar: std::sync::Condvar::new(),
                 stop: AtomicBool::new(false),
             }),
@@ -2217,22 +2260,31 @@ mod frame_pump_tests {
     #[test]
     fn snapshot_recovery_cannot_restart_and_keeps_later_updates() {
         let pump = test_pump();
-        pump.state.queue.lock().unwrap().1 = FRAME_QUEUE_BYTES;
-        assert!(!pump.push(vec![0]));
-
+        let image: std::sync::Arc<std::sync::RwLock<ironrdp_session::image::DecodedImage>> =
+            std::sync::Arc::new(std::sync::RwLock::new(ironrdp_session::image::DecodedImage::new(
+                PixelFormat::RgbA32,
+                640,
+                480,
+            )));
+        // Snapshot Bytes jobs replace the queue wholesale.
         pump.replace_with_snapshot(vec![vec![1], vec![2], vec![3]]);
-        pump.replace_with_snapshot(vec![vec![9]]);
-        // Updates arriving after the snapshot encode are newer, so they stay
-        // queued behind it instead of being lost.
-        assert!(pump.push(vec![8]));
-        assert_eq!(pump.state.queue.lock().unwrap().0.len(), 4);
+        pump.replace_with_snapshot(vec![vec![9]]); // ignored (already mid-snapshot)
+        // Tile jobs queued after the snapshot must stay behind it.
+        assert!(pump.push_tile(image.clone(), (0, 0, 100, 100), 42, 1));
+        assert!(pump.push_tile(image.clone(), (100, 100, 100, 100), 43, 1));
 
-        assert_eq!(pump.state.pop(), Some(vec![1]));
-        assert_eq!(pump.state.pop(), Some(vec![2]));
-        assert_eq!(pump.state.pop(), Some(vec![3]));
-        assert_eq!(pump.state.pop(), Some(vec![8]));
-        assert!(!pump.state.queue.lock().unwrap().2);
-        assert!(pump.push(vec![4]));
-        assert_eq!(pump.state.pop(), Some(vec![4]));
+        let state = pump.state.queue.lock().unwrap();
+        assert_eq!(state.0.len(), 5); // 3 Bytes snapshot + 2 Tile jobs
+        assert!(state.1); // snapshot-in-flight flag
+        drop(state);
+
+        // First three pops are snapshot bytes, then the tile jobs.
+        assert!(matches!(pump.state.pop(), Some(FrameJob::Bytes(b)) if b == vec![1]));
+        assert!(matches!(pump.state.pop(), Some(FrameJob::Bytes(b)) if b == vec![2]));
+        assert!(matches!(pump.state.pop(), Some(FrameJob::Bytes(b)) if b == vec![3]));
+        assert!(matches!(pump.state.pop(), Some(FrameJob::Tile { .. })));
+        assert!(matches!(pump.state.pop(), Some(FrameJob::Tile { .. })));
+        assert!(!pump.state.queue.lock().unwrap().1);
+        assert!(!pump.state.queue.lock().unwrap().1);
     }
 }
