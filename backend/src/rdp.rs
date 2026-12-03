@@ -79,8 +79,12 @@ struct SessionParams {
 }
 
 // P3c: tokio async framed（全程 async connector + async session loop）。
+// 注意：ironrdp_tokio::Framed 需要 S: StreamWrapper，tokio_rustls::TlsStream
+// 不直接实现 —— 必须包一层 ironrdp_tokio::TokioStream<S>。
 // 不再用 Arc<Mutex> —— tokio::select! 单线程执行，framed 不会被并发访问。
-type UpgradedFramed = ironrdp_tokio::Framed<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>;
+type UpgradedFramed = ironrdp_tokio::Framed<
+    ironrdp_tokio::TokioStream<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>,
+>;
 
 /// (info, framed, connection_result) after a successful handshake.
 type Opened = (SessionInfo, UpgradedFramed, ironrdp_connector::ConnectionResult);
@@ -174,7 +178,7 @@ async fn open_session_async(
     params: &Arc<SessionParams>,
     emitter: Option<&PluginEmitter>,
 ) -> Result<Opened, ConnectFailure> {
-    use ironrdp_tokio::{connect_begin, connect_finalize, mark_as_upgraded, Framed as TokioFramed};
+    use ironrdp_tokio::{connect_begin, connect_finalize, mark_as_upgraded};
 
     let width = params.width.load(Ordering::Relaxed);
     let height = params.height.load(Ordering::Relaxed);
@@ -196,9 +200,11 @@ async fn open_session_async(
         .local_addr()
         .map_err(|e| ConnectFailure(format!("Local address unavailable: {e}")))?;
 
-    let mut framed = TokioFramed::new(tcp
+    // P3c: tokio::net::TcpStream 也不直接实现 StreamWrapper —— 包 TokioStream
+    let tcp_clone = tcp
         .try_clone()
-        .map_err(|e| ConnectFailure(format!("TcpStream clone failed: {e}")))?);
+        .map_err(|e| ConnectFailure(format!("TcpStream clone failed: {e}")))?;
+    let mut framed = ironrdp_tokio::Framed::new(ironrdp_tokio::TokioStream::new(tcp_clone));
     let config = build_config(
         params.username.clone(),
         params.password.clone(),
@@ -229,8 +235,8 @@ async fn open_session_async(
         .await
         .map_err(|e| ConnectFailure(format!("RDP connect sequence failed: {e}")))?;
 
-    // P3c: ironrdp_tokio Framed::into_inner() — 拿到底层 tokio TcpStream
-    let initial_stream = framed.into_inner();
+    // P3c: tokio Framed::into_inner_no_leftover() → TokioStream → TcpStream
+    let initial_stream = framed.into_inner_no_leftover().into_inner();
     let (tls_stream, server_public_key, fingerprint) = tls_upgrade_async(initial_stream, &params.dial_host)
         .await?;
     let fingerprint_display = endpoint::format_fingerprint(&fingerprint);
@@ -286,7 +292,8 @@ async fn open_session_async(
 
     // P3c: ironrdp_tokio 版本
     let upgraded = mark_as_upgraded(should_upgrade, &mut connector);
-    let mut upgraded_framed = TokioFramed::new(tls_stream);
+    // P3c: tls_stream 也需要 TokioStream 包装才能进 ironrdp_tokio::Framed
+    let mut upgraded_framed = ironrdp_tokio::Framed::new(ironrdp_tokio::TokioStream::new(tls_stream));
     let mut network_client = OfflineKdcNetworkClient;
     let server_name = ironrdp_connector::ServerName::new(params.dial_host.clone());
     // P3c: async connect_finalize — 返回 ConnectionOutcome，用 into_connected() 拿到 ConnectionResult
