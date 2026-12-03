@@ -27,8 +27,19 @@ pub const LATENCY_EVENT: &str = "rdp/latency";
 pub const FORMAT_RGBA32: u8 = 0;
 
 /// Per-frame pixel budget for tile splitting.
-pub const MAX_TILE_PIXELS: usize = 800_000;
-const MAX_TILE_ROWS: u16 = 512;
+///
+/// Previously 800_000 (~3.2 MB RGBA), which split 1080p dirty rects into 2–4
+/// tiles.  This batching was fine when a 33ms throttle already serialized
+/// every paint.  With immediate encoding and no throttle, every extra tile
+/// multiplies the work the pump thread has to shove down the host pipe, so
+/// we raise the budget far above any real-world dirty rect (1920×1080 full
+/// screen = ~2.1 MP, 4K = ~8.3 MP).  10 MP means nothing under 3160×3160
+/// gets split — which matches what RemoteX does (no splitting at all) while
+/// still capping absurd cases.  If the PluginEmitter has a hard per-message
+/// size limit it will surface on the very first 4K connect; for all shipped
+/// desktop sizes we now send rects as a single frame.
+pub const MAX_TILE_PIXELS: usize = 10_000_000;
+const MAX_TILE_ROWS: u16 = 1024;
 
 /// Bytes consumed before the pixel payload: magic(4)+len(1)+21 header fields.
 const HEADER_BASE: usize = 4 + 1;

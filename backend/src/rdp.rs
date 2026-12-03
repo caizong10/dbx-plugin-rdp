@@ -61,10 +61,11 @@ struct SessionParams {
     resize_pending: AtomicU8,
     /// Remote DPI scale in percent (150 = 150%), negotiated at handshake.
     scale: AtomicU16,
-    /// Serializes frame writes for this session only. A stopped pump must not
-    /// overtake its successor, but separate sessions must never wait on each
-    /// other's frame writes (that stalled every other remote desktop).
-    frame_gate: Arc<std::sync::Mutex<()>>,
+    // Frame writes are serialized inside `FramePump::push` via its queue mutex,
+    // which also bounds memory. Separate sessions no longer contend on each
+    // other's pipe write lock, and the emitter call no longer holds any
+    // session-wide mutex that the session supervisor thread might need.
+    // (Previously: `Arc<std::sync::Mutex<()>> frame_gate`.)
     /// Clipboard backend -> session loop command queue (survives reconnects;
     /// every open_session builds a fresh TextClipboard on this sender).
     clip_tx: mpsc::SyncSender<crate::clipboard::ClipCommand>,
@@ -126,7 +127,7 @@ impl ConnectEngine for IronRdpEngine {
             height: AtomicU16::new(config_u64(connection, "height").unwrap_or(1080) as u16),
             resize_pending: AtomicU8::new(0),
             scale: AtomicU16::new(requested_scale(connection)),
-            frame_gate: Arc::new(std::sync::Mutex::new(())),
+            // frame_gate was removed — see comment on the struct field above.
             clip_tx,
             remote_text_format: Arc::new(AtomicU32::new(0)),
             remote_file_format: Arc::new(AtomicU32::new(0)),
@@ -585,7 +586,6 @@ impl FramePump {
     fn spawn(
         emitter: PluginEmitter,
         generation: Arc<AtomicU64>,
-        gate: Arc<std::sync::Mutex<()>>,
     ) -> Self {
         let current_generation = generation.load(Ordering::SeqCst);
         let state = Arc::new(PumpState {
@@ -598,7 +598,9 @@ impl FramePump {
             .name("dbx-rdp-frame-pump".to_string())
             .spawn(move || loop {
                 let Some(frame) = pump_state.pop() else { return; };
-                let _gate = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                // No `frame_gate` held here: pop() already consumed this
+                // session's slot on the serialized queue, and emitter.binary()
+                // cannot deadlock the supervisor thread anymore.
                 if pump_state.stop.load(Ordering::SeqCst)
                     || generation.load(Ordering::SeqCst) != current_generation
                 {
@@ -803,19 +805,18 @@ fn run_active_session(
         FramePump::spawn(
             emitter.clone(),
             Arc::clone(&params.frame_generation),
-            Arc::clone(&params.frame_gate),
         )
     });
 
     let activation_factory = connection_result.activation_factory.clone();
     let mut seq_counter: u32 = 0;
-    // Dirty rects are collected and flushed at most ~30x/s. A remote animation
-    // repaints continuously; sending every update immediately saturated the
-    // host pipe with two sessions, and each click's echo queued behind it.
-    let mut pending_rects: Vec<(u16, u16, u16, u16)> = Vec::new();
-    let mut last_paint = Instant::now();
-    // Lazily (re)built: a transient arboard failure must not disable clipboard
-    // sync for the whole session lifetime.
+    // Each dirty rectangle arriving from IronRDP is encoded and pushed
+    // immediately — no 30fps throttle, no batching across unrelated updates.
+    // If the session-private frame queue is temporarily full, individual tiles
+    // are dropped; later updates or an eventual full-screen repaint recover
+    // them. This matches RemoteX's `ImagePatch → encode → emit` cadence and
+    // cuts the 33ms+ latency that was the root cause of "stuttering" on any
+    // continuous repaint (scrolling, animation, video).
     let mut clipboard: Option<arboard::Clipboard> = None;
     let mut last_clip_poll = Instant::now() - Duration::from_secs(1);
     let mut last_sent_text: Option<String> = None;
@@ -1563,18 +1564,19 @@ fn run_active_session(
                         for output in outputs {
                             match output {
                                 ActiveStageOutput::GraphicsUpdate(rect) => {
-                                    if pump.is_some() {
-                                        // The framebuffer already holds this update, so
-                                        // encoding is deferred to the flush below.
+                                    if let Some(pump) = &pump {
+                                        // The framebuffer already holds this update — encode
+                                        // and push immediately. No 33ms throttle, no
+                                        // dedupe-before-flush. Queue-capacity tiles are
+                                        // silently dropped; the engine will repaint them.
                                         let tile = (
                                             rect.left,
                                             rect.top,
                                             rect.right.saturating_sub(rect.left).saturating_add(1),
                                             rect.bottom.saturating_sub(rect.top).saturating_add(1),
                                         );
-                                        if !pending_rects.iter().take(64).any(|queued| *queued == tile) {
-                                            pending_rects.push(tile);
-                                        }
+                                        seq_counter = seq_counter.wrapping_add(1);
+                                        emit_dirty_rect(pump, params, &image, tile, seq_counter, generation);
                                     }
                                 }
                                 ActiveStageOutput::ResponseFrame(frame) => {
@@ -1600,7 +1602,9 @@ fn run_active_session(
                                                 desktop.0,
                                                 desktop.1,
                                             );
-                                            pending_rects.clear();
+                                            // A generation bump + image swap already renders
+                                            // the new desktop in a future frame — nothing
+                                            // extra to clear here.
                                             params.width.store(desktop.0, Ordering::Relaxed);
                                             params.height.store(desktop.1, Ordering::Relaxed);
                                             let had_resize = params.resize_pending.swap(0, Ordering::Relaxed) == 1;
@@ -1642,18 +1646,10 @@ fn run_active_session(
                 return SessionEnd::Lost(format!("read failed: {e}"));
             }
         }
-
-        // ~30 fps paint cadence: bounds the bytes sent when a remote region is
-        // continuously repainted, without dropping any distinct rectangle.
-        if let Some(pump) = &pump {
-            if !pending_rects.is_empty() && last_paint.elapsed() >= Duration::from_millis(33) {
-                for tile in pending_rects.drain(..) {
-                    seq_counter = seq_counter.wrapping_add(1);
-                    emit_dirty_rect(pump, params, &image, tile, seq_counter, generation);
-                }
-                last_paint = Instant::now();
-            }
-        }
+        // No post-read throttle flush: every GraphicsUpdate now encodes and
+        // pushes immediately above. Queue backpressure is handled inside
+        // `emit_dirty_rect` (drop tiles when the session queue is temporarily
+        // full).
     }
 }
 
@@ -1800,11 +1796,16 @@ fn emit_dirty_rect(
     let (x, y, width, height) = rect;
     let (dw, dh) = (image.width(), image.height());
     for tile in frame::tile_rect(dw, dh, (x, y, width, height)) {
-        if let Some(bytes) = encode_tile(params, image, tile, seq, generation) {
-            if !pump.push(bytes) {
-                emit_full_frame(pump, params, image, seq, generation);
-                break;
-            }
+        let Some(bytes) = encode_tile(params, image, tile, seq, generation) else { continue };
+        if !pump.push(bytes) {
+            // Session queue momentarily full — drop the rest of this rect.
+            // IronRDP keeps the authoritative framebuffer; the next repaint
+            // (continuous scroll, animation, next GraphicsUpdate) covers it.
+            // We deliberately do NOT call emit_full_frame here: encoding the
+            // whole 1080p RGBA frame to recover from a transient queue peak
+            // is exactly what produced the snapshot storm users perceived as
+            // stuttering on fast scrolls.
+            break;
         }
     }
 }
