@@ -15,23 +15,22 @@ path = "src/lib.rs"
 dbx-plugin-sdk = { path = "vendor/dbx-plugin-sdk" }
 serde_json = "1"
 
-# IronRDP stack (Devolutions, pure Rust RDP). Versions and feature choices
-# verified against docs.rs/crates.io on 2026-10-20. rustls uses the ring
-# provider so the build needs no NASM/CMake; connector re-exports sspi with
-# the network_client module ungated.
-ironrdp-connector = "0.10"
-ironrdp-session = "0.11"
-ironrdp-blocking = "0.10"
-ironrdp-graphics = "0.9"
-# DisplayControl DVC for dynamic resize (both are already pulled in by
-# ironrdp-session; naming them here lets the engine attach the channel).
-ironrdp-displaycontrol = "0.8"
-ironrdp-dvc = "0.8"
-ironrdp-core = "0.2"
-ironrdp-cliprdr = "0.7"
-ironrdp-svc = "0.8"
+# IronRDP stack (Devolutions, pure Rust RDP).
+# Bumped from 0.10/0.11/0.9/0.7 in perf/v0.4-ultra to match ironrdp-tokio 0.12.
+# If upstream API breaking changes surface on CI, revert and use
+# tokio::spawn_blocking as a softer F1 path instead of ironrdp-async.
+ironrdp-connector = "0.12"
+ironrdp-session = "0.12"
+ironrdp-tokio = "0.12"
+ironrdp-graphics = "0.10"
+ironrdp-cliprdr = "0.8"
+ironrdp-pdu = { version = "0.10", features = ["std"] }
+ironrdp-dvc = "0.9"
+ironrdp-svc = "0.9"
+ironrdp-displaycontrol = "0.9"
+ironrdp-core = "0.3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-util", "sync", "time", "mpsc"] }
 arboard = { version = "3.7", default-features = false }
-ironrdp-pdu = { version = "0.9", features = ["std"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
 x509-cert = "0.2"
 sha2 = "0.10"
