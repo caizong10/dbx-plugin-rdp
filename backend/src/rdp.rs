@@ -140,7 +140,7 @@ impl ConnectEngine for IronRdpEngine {
         let peer_addr = info.dial_host.clone() + ":" + &info.dial_port.to_string();
 
         let (shutdown_tx, shutdown_rx) = mpsc::channel::<()>();
-        let (commands_tx, commands_rx) = mpsc::channel::<SessionCommand>();
+        let (commands_tx, commands_rx) = mpsc::sync_channel::<SessionCommand>(128);
 
         let task = std::thread::Builder::new()
             .name(format!("dbx-rdp-{connection_id}"))
@@ -1031,6 +1031,110 @@ fn run_active_session(
             return SessionEnd::ApplySize;
         }
 
+        match framed.read_pdu() {
+            Ok((action, payload)) => {
+                // RX PDU dump: on slow-path frames, peek the MCS channel id;
+                // when it is the CLIPRDR channel, dump the raw user_data
+                // (post-MCS, pre-PDU-decode) for byte-level diffing.
+                if let (Some(want), ironrdp_pdu::Action::X224) = (cliprdr_channel_id, action) {
+                    if let Ok(ctx) = ironrdp_pdu::mcs::decode_send_data_indication(&payload) {
+                        if ctx.channel_id == want {
+                            crate::clip_dump::dump_svc_chunk(ctx.user_data);
+                        }
+                    }
+                }
+                match active_stage.process(&mut image, action, &payload) {
+                    Ok(outputs) => {
+                        for output in outputs {
+                            match output {
+                                ActiveStageOutput::GraphicsUpdate(rect) => {
+                                    if let Some(pump) = &pump {
+                                        // The framebuffer already holds this update — encode
+                                        // and push immediately. No 33ms throttle, no
+                                        // dedupe-before-flush. Queue-capacity tiles are
+                                        // silently dropped; the engine will repaint them.
+                                        let tile = (
+                                            rect.left,
+                                            rect.top,
+                                            rect.right.saturating_sub(rect.left).saturating_add(1),
+                                            rect.bottom.saturating_sub(rect.top).saturating_add(1),
+                                        );
+                                        seq_counter = seq_counter.wrapping_add(1);
+                                        emit_dirty_rect(pump, params, &image, tile, seq_counter, generation);
+                                    }
+                                }
+                                ActiveStageOutput::ResponseFrame(frame) => {
+                                    if let Err(e) = framed.write_all(&frame) {
+                                        return SessionEnd::Lost(format!("write failed: {e}"));
+                                    }
+                                }
+                                ActiveStageOutput::Terminate(reason) => {
+                                    tracing::info!("RDP session terminated: {reason:?}");
+                                    return SessionEnd::Lost(format!("terminated: {reason:?}"));
+                                }
+                                ActiveStageOutput::DeactivateAll => {
+                                    tracing::info!("Deactivation-Reactivation sequence started");
+                                    // Reactivation is a handshake, not an idle input poll.
+                                    // Restore the short timeout after the bounded handshake.
+                                    let _ = framed.get_inner_mut().0.sock.set_read_timeout(Some(Duration::from_secs(8)));
+                                    let activation = run_activation_sequence(framed, &activation_factory);
+                                    let _ = framed.get_inner_mut().0.sock.set_read_timeout(Some(Duration::from_millis(5)));
+                                    match activation {
+                                        Ok(desktop) => {
+                                            image = ironrdp_session::image::DecodedImage::new(
+                                                PixelFormat::RgbA32,
+                                                desktop.0,
+                                                desktop.1,
+                                            );
+                                            // A generation bump + image swap already renders
+                                            // the new desktop in a future frame — nothing
+                                            // extra to clear here.
+                                            params.width.store(desktop.0, Ordering::Relaxed);
+                                            params.height.store(desktop.1, Ordering::Relaxed);
+                                            let had_resize = params.resize_pending.swap(0, Ordering::Relaxed) == 1;
+                                            if had_resize {
+                                                apply_pending = None;
+                                            }
+                                            if let Some(emitter) = emitter {
+                                                let _ = emitter.event(
+                                                    frame::DESKTOP_EVENT,
+                                                    serde_json::json!({
+                                                        "connectionId": params.connection_id,
+                                                        "width": desktop.0,
+                                                        "height": desktop.1,
+                                                        "generation": generation,
+                                                        "resizeAck": had_resize,
+                                                    }),
+                                                );
+                                            }
+                                        }
+                                        Err(error) if apply_pending.is_some() => {
+                                            emit_resize_fallback(emitter, params, &error);
+                                            return SessionEnd::ApplySize;
+                                        }
+                                        Err(error) => return SessionEnd::Lost(error),
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    Err(error) => return SessionEnd::Lost(format!("session processing: {error}")),
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => {}
+            Err(e) => {
+                if shutdown.try_recv().is_ok() {
+                    return SessionEnd::UserRequested;
+                }
+                return SessionEnd::Lost(format!("read failed: {e}"));
+            }
+        }
+        // No post-read throttle flush: every GraphicsUpdate now encodes and
+        // pushes immediately above. Queue backpressure is handled inside
+        // `emit_dirty_rect` (drop tiles when the session queue is temporarily
+        // full).
+
         // Clipboard pump: commands queued by the CLIPRDR backend.
         while let Ok(command) = clip_rx.try_recv() {
             use crate::clipboard::ClipCommand;
@@ -1547,109 +1651,6 @@ fn run_active_session(
             last_clip_poll = Instant::now();
         }
 
-        match framed.read_pdu() {
-            Ok((action, payload)) => {
-                // RX PDU dump: on slow-path frames, peek the MCS channel id;
-                // when it is the CLIPRDR channel, dump the raw user_data
-                // (post-MCS, pre-PDU-decode) for byte-level diffing.
-                if let (Some(want), ironrdp_pdu::Action::X224) = (cliprdr_channel_id, action) {
-                    if let Ok(ctx) = ironrdp_pdu::mcs::decode_send_data_indication(&payload) {
-                        if ctx.channel_id == want {
-                            crate::clip_dump::dump_svc_chunk(ctx.user_data);
-                        }
-                    }
-                }
-                match active_stage.process(&mut image, action, &payload) {
-                    Ok(outputs) => {
-                        for output in outputs {
-                            match output {
-                                ActiveStageOutput::GraphicsUpdate(rect) => {
-                                    if let Some(pump) = &pump {
-                                        // The framebuffer already holds this update — encode
-                                        // and push immediately. No 33ms throttle, no
-                                        // dedupe-before-flush. Queue-capacity tiles are
-                                        // silently dropped; the engine will repaint them.
-                                        let tile = (
-                                            rect.left,
-                                            rect.top,
-                                            rect.right.saturating_sub(rect.left).saturating_add(1),
-                                            rect.bottom.saturating_sub(rect.top).saturating_add(1),
-                                        );
-                                        seq_counter = seq_counter.wrapping_add(1);
-                                        emit_dirty_rect(pump, params, &image, tile, seq_counter, generation);
-                                    }
-                                }
-                                ActiveStageOutput::ResponseFrame(frame) => {
-                                    if let Err(e) = framed.write_all(&frame) {
-                                        return SessionEnd::Lost(format!("write failed: {e}"));
-                                    }
-                                }
-                                ActiveStageOutput::Terminate(reason) => {
-                                    tracing::info!("RDP session terminated: {reason:?}");
-                                    return SessionEnd::Lost(format!("terminated: {reason:?}"));
-                                }
-                                ActiveStageOutput::DeactivateAll => {
-                                    tracing::info!("Deactivation-Reactivation sequence started");
-                                    // Reactivation is a handshake, not an idle input poll.
-                                    // Restore the short timeout after the bounded handshake.
-                                    let _ = framed.get_inner_mut().0.sock.set_read_timeout(Some(Duration::from_secs(8)));
-                                    let activation = run_activation_sequence(framed, &activation_factory);
-                                    let _ = framed.get_inner_mut().0.sock.set_read_timeout(Some(Duration::from_millis(5)));
-                                    match activation {
-                                        Ok(desktop) => {
-                                            image = ironrdp_session::image::DecodedImage::new(
-                                                PixelFormat::RgbA32,
-                                                desktop.0,
-                                                desktop.1,
-                                            );
-                                            // A generation bump + image swap already renders
-                                            // the new desktop in a future frame — nothing
-                                            // extra to clear here.
-                                            params.width.store(desktop.0, Ordering::Relaxed);
-                                            params.height.store(desktop.1, Ordering::Relaxed);
-                                            let had_resize = params.resize_pending.swap(0, Ordering::Relaxed) == 1;
-                                            if had_resize {
-                                                apply_pending = None;
-                                            }
-                                            if let Some(emitter) = emitter {
-                                                let _ = emitter.event(
-                                                    frame::DESKTOP_EVENT,
-                                                    serde_json::json!({
-                                                        "connectionId": params.connection_id,
-                                                        "width": desktop.0,
-                                                        "height": desktop.1,
-                                                        "generation": generation,
-                                                        "resizeAck": had_resize,
-                                                    }),
-                                                );
-                                            }
-                                        }
-                                        Err(error) if apply_pending.is_some() => {
-                                            emit_resize_fallback(emitter, params, &error);
-                                            return SessionEnd::ApplySize;
-                                        }
-                                        Err(error) => return SessionEnd::Lost(error),
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                    Err(error) => return SessionEnd::Lost(format!("session processing: {error}")),
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => {}
-            Err(e) => {
-                if shutdown.try_recv().is_ok() {
-                    return SessionEnd::UserRequested;
-                }
-                return SessionEnd::Lost(format!("read failed: {e}"));
-            }
-        }
-        // No post-read throttle flush: every GraphicsUpdate now encodes and
-        // pushes immediately above. Queue backpressure is handled inside
-        // `emit_dirty_rect` (drop tiles when the session queue is temporarily
-        // full).
     }
 }
 

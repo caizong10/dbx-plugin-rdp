@@ -493,7 +493,7 @@ impl RdpPlugin {
                         .map(|session| {
                             session
                                 .session.commands
-                                .send(SessionCommand::Resize { width, height })
+                                .try_send(SessionCommand::Resize { width, height })
                                 .is_ok()
                         })
                         .unwrap_or(false);
@@ -541,7 +541,7 @@ impl RdpPlugin {
                     && (256..=8192).contains(&width) && (200..=8192).contains(&height)
                     && width % 4 == 0 && height % 4 == 0
                     && u32::from(width) * u32::from(height) <= 3840 * 2160;
-                let accepted = valid && registered.session.commands.send(SessionCommand::ApplySize { width, height, scale: None }).is_ok();
+                let accepted = valid && registered.session.commands.try_send(SessionCommand::ApplySize { width, height, scale: None }).is_ok();
                 if accepted { registered.initial_resize_used = true; }
                 notification = Some(("initial-resize-result", json!({"sessionId": String::from_utf8_lossy(&session_id), "accepted": accepted})));
                 None
@@ -553,7 +553,7 @@ impl RdpPlugin {
             InputKind::Resize { width, height } => Some(SessionCommand::Resize { width, height }),
             other => Some(SessionCommand::Input(other)),
         };
-        if let Some(command) = command { let _ = registered.session.commands.send(command); }
+        if let Some(command) = command { let _ = registered.session.commands.try_send(command); }
         drop(guard);
         if let (Some(emitter), Some((state, detail))) = (emitter, notification) {
             let _ = emitter.event(frame::STATUS_EVENT, frame::status_payload(&message.connection_id, state, Some(detail)));
