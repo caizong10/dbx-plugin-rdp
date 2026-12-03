@@ -1,4 +1,4 @@
-//! Real IronRDP connection engine.
+﻿//! Real IronRDP connection engine.
 //!
 //! Blocking IronRDP stack on a dedicated supervisor thread per session:
 //! TCP -> TLS (rustls+ring) -> cert trust (host/requestUserInput) ->
@@ -426,138 +426,692 @@ fn is_pure_mouse_move(kind: &InputKind) -> bool {
 }
 
 fn wait_for_retry(commands: &mpsc::Receiver<SessionCommand>, shutdown: &mpsc::Receiver<()>) -> bool {
+    loop {
+        if shutdown.try_recv().is_ok() {
+            return false;
+        }
+        match commands.recv_timeout(Duration::from_millis(100)) {
+            Ok(SessionCommand::Input(InputKind::Retry)) => return true,
+            Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return false,
+        }
+    }
+}
+
+fn session_supervisor(
+    params: Arc<SessionParams>,
+    framed: UpgradedFramed,
+    result: ironrdp_connector::ConnectionResult,
+    emitter: Option<PluginEmitter>,
+    commands: mpsc::Receiver<SessionCommand>,
+    clip_rx: mpsc::Receiver<crate::clipboard::ClipCommand>,
+    shutdown: mpsc::Receiver<()>,
+) {
+    let mut backoff = Duration::from_millis(500);
+    let mut attempt = 0u32;
+    // True right after the user pressed Apply: the first reconnect attempt is
+    // reported as "connecting" instead of a scary "reconnecting (attempt 1)".
+    let mut user_initiated = false;
+    let mut next: Option<(UpgradedFramed, ironrdp_connector::ConnectionResult)> = Some((framed, result));
+    // Network latency badge: a TCP handshake probe to the same endpoint while
+    // the supervisor lives. Dropped (and stopped) when the session ends.
+    let _latency = spawn_latency_probe(&emitter, &params);
+
+    loop {
+        let (mut framed, result) = match next.take() {
+            Some(pair) => pair,
+            None => {
+                // Transport died or a resize needs a fresh desktop: reconnect
+                // with exponential backoff. After the bounded ladder is
+                // exhausted, keep this same supervisor alive and wait for the
+                // explicit kind-7 Retry command instead of leaving a dead
+                // command sender in the session registry.
+                loop {
+                    if shutdown.try_recv().is_ok() {
+                        emit_status(&emitter, &params, "disconnected", None);
+                        return;
+                    }
+                    attempt += 1;
+                    let state = if attempt == 1 && user_initiated { "connecting" } else { "reconnecting" };
+                    emit_status(&emitter, &params, state, Some(attempt));
+                    user_initiated = false;
+                    std::thread::sleep(backoff);
+                    backoff = (backoff * 2).min(Duration::from_secs(30));
+                    match open_session(&params, emitter.as_ref()) {
+                        Ok((_, new_framed, new_result)) => {
+                            backoff = Duration::from_millis(500);
+                            attempt = 0;
+                            next = Some((new_framed, new_result));
+                            break;
+                        }
+                        Err(error) => {
+                            tracing::warn!("reconnect attempt {attempt} failed: {}", error.0);
+                            emit_status(&emitter, &params, "retry-failed", Some(attempt));
+                            if attempt >= 10 {
+                                emit_status(&emitter, &params, "retry-exhausted", Some(attempt));
+                                if !wait_for_retry(&commands, &shutdown) {
+                                    emit_status(&emitter, &params, "disconnected", None);
+                                    return;
+                                }
+                                attempt = 0;
+                                backoff = Duration::ZERO;
+                                user_initiated = true;
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+        };
+
+        // P3b: tokio runtime + select! 事件驱动主循环，替代原来的
+        // blocking run_active_session（5ms poll timeout 锁死输入延迟）。
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_time()
+            .enable_io()
+            .build()
+            .expect("tokio runtime creation failed");
+
+        // std::mpsc → tokio::sync::mpsc 桥接 — select! 能立即命中
+        let (cmd_async_tx, cmd_async_rx) = tokio::sync::mpsc::channel::<SessionCommand>(256);
+        rt.spawn({
+            let mut std_rx = commands;
+            async move { while let Ok(cmd) = std_rx.recv() { if cmd_async_tx.send(cmd).await.is_err() { break; } } }
+        });
+        let (sd_async_tx, sd_async_rx) = tokio::sync::mpsc::channel::<()>(1);
+        rt.spawn({
+            let mut std_sd = shutdown;
+            async move { let _ = sd_async_tx.send(std_sd.recv().await.ok_or(())).await; }
+        });
+
+        let framed_async = std::sync::Arc::new(std::sync::Mutex::new(framed));
+        let reason = rt.block_on(run_active_session_async(
+            &params,
+            framed_async,
+            result,
+            emitter.as_ref(),
+            cmd_async_rx,
+            &clip_rx,
+            sd_async_rx,
+        ));
+        if shutdown.try_recv().is_ok() {
+            emit_status(&emitter, &params, "disconnected", None);
+            return;
+        }
+        match reason {
+            SessionEnd::UserRequested => {
+                tracing::info!("RDP session task stopping on request");
+                emit_status(&emitter, &params, "disconnected", None);
+                return;
+            }
+            SessionEnd::ResizeFallback(cause) => {
+                tracing::info!("resize fallback: {cause}; reopening with new size");
+            }
+            SessionEnd::ApplySize => {
+                // User intent: skip the backoff ladder entirely.
+                backoff = Duration::from_millis(0);
+                attempt = 0;
+                user_initiated = true;
+            }
+            SessionEnd::Lost(cause) => {
+                tracing::warn!("RDP session lost: {cause}; will reconnect");
+                emit_status(&emitter, &params, "connection-lost", None);
+            }
+        }
+        next = None;
+    }
+}
+
+/// Decoupled frame delivery: the session thread encodes tiles and pushes the
+/// bytes onto a byte-bounded queue; a pump thread drains it into the host's
+/// binary channel. Without this, a burst of graphics updates (fast scrolling)
+/// filled the host pipe, the session thread blocked inside emitter.binary(),
+/// and neither socket reads nor queued input were processed until the pipe
+/// drained — experienced as "mouse disconnects while scrolling". When the
+/// queue exceeds its byte budget, replace the pending updates with a complete
+/// framebuffer snapshot. A snapshot may exceed the normal queue budget; this
+/// bounds recovery memory by one desktop rather than losing pixels permanently.
+// One 1080p RGBA screen plus headroom: a smaller cap turned every full-screen
+// refresh into an extra snapshot encode on top of the tiles just queued.
+/// Count-based cap on queued *frame jobs*. A Tile job is ~64 bytes
+/// (Arc<RwLock<DecodedImage>> clone + rect + seq + generation), so 256 of
+/// them cost ~16 KB regardless of desktop size. Bytes jobs (snapshot) always
+/// replace the queue wholesale so they never hit this cap.
+const FRAME_QUEUE_CAP: usize = 256;
+
+/// Unit of frame work between session loop (producer) and pump thread
+/// (encoder + emitter). Tile jobs are cheap to queue (atomic Arc clone,
+/// zero memcpy); the pump thread owns the encode so the session loop is
+/// never blocked by a 1080p row-by-row RGBA copy.
+enum FrameJob {
+    Tile {
+        image: std::sync::Arc<std::sync::RwLock<ironrdp_session::image::DecodedImage>>,
+        tile: (u16, u16, u16, u16),
+        seq: u32,
+        generation: u32,
+    },
+    Bytes(Vec<u8>),
+}
+
+pub struct FramePump {
+    state: Arc<PumpState>,
+}
+
+struct PumpState {
+    // bool = snapshot-in-flight flag; deps replace_with_snapshot's "do not
+    // restart mid-send" guard.
+    queue: std::sync::Mutex<(std::collections::VecDeque<FrameJob>, bool)>,
+    cvar: std::sync::Condvar,
+    stop: std::sync::atomic::AtomicBool,
+}
+
+impl PumpState {
+    fn pop(&self) -> Option<FrameJob> {
+        let mut guard = self.queue.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        while guard.0.is_empty() && !self.stop.load(Ordering::Relaxed) {
+            guard = self.cvar.wait(guard).unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+        if self.stop.load(Ordering::Relaxed) {
+            return None;
+        }
+        let job = guard.0.pop_front().expect("non-empty");
+        if guard.0.is_empty() {
+            guard.1 = false;
+        }
+        Some(job)
+    }
+}
+
+impl FramePump {
+    fn spawn(
+        emitter: PluginEmitter,
+        generation: Arc<AtomicU64>,
+        params: Arc<SessionParams>,
+    ) -> Self {
+        let current_generation = generation.load(Ordering::SeqCst);
+        let state = Arc::new(PumpState {
+            queue: std::sync::Mutex::new((std::collections::VecDeque::new(), false)),
+            cvar: std::sync::Condvar::new(),
+            stop: std::sync::atomic::AtomicBool::new(false),
+        });
+        let pump_state = Arc::clone(&state);
+        let _ = std::thread::Builder::new()
+            .name("dbx-rdp-frame-pump".to_string())
+            .spawn(move || loop {
+                let Some(job) = pump_state.pop() else { return; };
+                if pump_state.stop.load(Ordering::SeqCst)
+                    || generation.load(Ordering::SeqCst) != current_generation
+                {
+                    return;
+                }
+                let bytes = match job {
+                    FrameJob::Tile { image, tile, seq, generation } => {
+                        let read = match image.read() {
+                            Ok(g) => g,
+                            Err(poisoned) => poisoned.into_inner(),
+                        };
+                        encode_tile(&params, &read, tile, seq, generation)
+                    }
+                    FrameJob::Bytes(bytes) => Some(bytes),
+                };
+                let Some(frame_bytes) = bytes else { continue };
+                if emitter.binary(frame::FRAME_CHANNEL, &frame_bytes).is_err() {
+                    return;
+                }
+            });
+        Self { state }
+    }
+
+    /// Queue a tile job. Cheap: one atomic Arc clone, no memcpy. Returns
+    /// false if the pump has been asked to stop. When FRAME_QUEUE_CAP is hit
+    /// the oldest Tile jobs are evicted — IronRDP's authoritative framebuffer
+    /// will repaint them on the next GraphicsUpdate.
+    fn push_tile(
+        &self,
+        image: std::sync::Arc<std::sync::RwLock<ironrdp_session::image::DecodedImage>>,
+        tile: (u16, u16, u16, u16),
+        seq: u32,
+        generation: u32,
+    ) -> bool {
+        if self.state.stop.load(Ordering::Relaxed) {
+            return false;
+        }
+        let mut guard = self
+            .state
+            .queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while guard.0.len() >= FRAME_QUEUE_CAP {
+            match guard.0.pop_front() {
+                Some(FrameJob::Tile { .. }) => {}
+                Some(FrameJob::Bytes(_)) => {
+                    guard.0.clear();
+                    break;
+                }
+                None => break,
+            }
+        }
+        guard.0.push_back(FrameJob::Tile { image, tile, seq, generation });
+        drop(guard);
+        self.state.cvar.notify_one();
+        true
+    }
+
+    /// Replace queued work with pre-encoded bytes (full-desktop snapshot).
+    /// A snapshot is sent before any queued tiles — guarantees the new
+    /// generation's framebuffer is what the frontend sees. Currently only
+    /// used by reconnect fallback.
+    fn replace_with_snapshot(&self, frames: Vec<Vec<u8>>) {
+        let mut guard = self.state.queue.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.1 {
+            return;
+        }
+        guard.1 = !frames.is_empty();
+        guard.0 = frames.into_iter().map(FrameJob::Bytes).collect();
+        drop(guard);
+        self.state.cvar.notify_one();
+    }
+}
+
+impl Drop for FramePump {
+    fn drop(&mut self) {
+        self.state.stop.store(true, Ordering::Relaxed);
+        self.state.cvar.notify_all();
+        // Not joined: if the pump is parked writing a full host pipe, waiting
+        // would hang session teardown. The thread exits on the next iteration.
+    }
+}
+
+/// Stops the latency probe thread when the session supervisor exits.
+struct LatencyProbe {
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for LatencyProbe {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Measure the endpoint's network round-trip time with a plain TCP handshake
+/// every few seconds (SYN/SYN-ACK is one RTT). The probe never carries data
+/// and closes immediately; it only feeds the workbench latency badge, so a
+/// failed probe reports "unknown" instead of touching the RDP session.
+fn spawn_latency_probe(
+    emitter: &Option<PluginEmitter>,
+    params: &Arc<SessionParams>,
+) -> Option<LatencyProbe> {
+    let emitter = emitter.clone()?;
+    let host = params.dial_host.clone();
+    let port = params.dial_port;
+    let connection_id = params.connection_id.clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_thread = Arc::clone(&stop);
+    std::thread::Builder::new()
+        .name(format!("dbx-rdp-latency-{connection_id}"))
+        .spawn(move || {
+            let addr = (host.as_str(), port)
+                .to_socket_addrs()
+                .ok()
+                .and_then(|mut addrs| addrs.next());
+            loop {
+                let rtt_ms = addr.and_then(|addr| {
+                    let started = Instant::now();
+                    TcpStream::connect_timeout(&addr, Duration::from_millis(1500))
+                        .ok()
+                        .map(|stream| {
+                            drop(stream);
+                            started.elapsed().as_millis() as u64
+                        })
+                });
+                let payload = serde_json::json!({
+                    "connectionId": connection_id,
+                    "rttMs": rtt_ms,
+                });
+                if emitter.event(frame::LATENCY_EVENT, payload).is_err() {
+                    return;
+                }
+                // 3 s cadence, sliced so a session teardown is noticed fast.
+                for _ in 0..30 {
+                    if stop_thread.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+        })
+        .ok()
+        .map(|_| LatencyProbe { stop })
+}
+
+fn emit_status(emitter: &Option<PluginEmitter>, params: &SessionParams, state: &str, attempt: Option<u32>) {
+    if let Some(emitter) = emitter {
+        let detail = attempt.map(|n| serde_json::json!({ "attempt": n }));
+        let _ = emitter.event(
+            frame::STATUS_EVENT,
+            frame::status_payload(&params.connection_id, state, detail),
+        );
+    }
+}
+
+async fn run_active_session_async(
+    params: &Arc<SessionParams>,
+    framed: std::sync::Arc<std::sync::Mutex<UpgradedFramed>>,
+    connection_result: ironrdp_connector::ConnectionResult,
+    emitter: Option<&PluginEmitter>,
+    mut commands: tokio::sync::mpsc::Receiver<SessionCommand>,
+    clip_rx: &std::sync::mpsc::Receiver<crate::clipboard::ClipCommand>,
+    mut shutdown: tokio::sync::mpsc::Receiver<()>,
+) -> SessionEnd {
+    use ironrdp_graphics::image_processing::PixelFormat;
+    use ironrdp_session::{ActiveStageBuilder, ActiveStageOutput};
+
+    crate::diag::reset();
+    crate::diag::note(&format!(
+        "session start: {}x{} channels={}",
+        connection_result.desktop_size.width,
+        connection_result.desktop_size.height,
+        connection_result.static_channels.channel_ids().count()
+    ));
+
+    let (stream, _leftover) = framed.lock().unwrap().get_inner_mut();
+    // 1ms read_timeout — P3a 改的：最坏输入延迟从 5ms → 1ms
+    let _ = stream.sock.set_read_timeout(Some(Duration::from_millis(1)));
+
+    let mut image: std::sync::Arc<std::sync::RwLock<ironrdp_session::image::DecodedImage>> =
+        std::sync::Arc::new(std::sync::RwLock::new(ironrdp_session::image::DecodedImage::new(
+            PixelFormat::RgbA32,
+            connection_result.desktop_size.width,
+            connection_result.desktop_size.height,
+        )));
+    // CLIPRDR channel id (RX dump filter): resolved BEFORE the channel set
+    // is moved into the stage.
+    let cliprdr_channel_id = connection_result
+        .static_channels
+        .get_channel_id_by_type::<ironrdp_cliprdr::CliprdrClient>();
+    let mut active_stage = ActiveStageBuilder {
+        static_channels: connection_result.static_channels,
+        user_channel_id: connection_result.user_channel_id,
+        io_channel_id: connection_result.io_channel_id,
+        message_channel_id: connection_result.message_channel_id,
+        share_id: connection_result.share_id,
+        compression_type: connection_result.compression_type,
+        enable_server_pointer: connection_result.enable_server_pointer,
+        pointer_software_rendering: connection_result.pointer_software_rendering,
+    }
+    .build();
+
+    // CLIPRDR init: ironrdp's client start() sends nothing and passively waits
+    // for the server's MonitorReady, but many Windows servers in turn wait for
+    // the client to send Capabilities first — neither moves, the channel never
+    // reaches Ready, and every copy/paste is silently dropped by require_ready.
+    // Kick it: in Initialization state initiate_copy() bundles Capabilities +
+    // TemporaryDirectory + FormatList, which is the client's opening move.
+    clip_op!(
+        &mut active_stage,
+        framed,
+        "cliprdr client init",
+        |cliprdr: &mut ironrdp_cliprdr::CliprdrClient| cliprdr
+            .initiate_copy(&crate::clipboard::supported_clipboard_formats())
+    );
+    // The opening handshake above is done; file advertise/paste operations
+    // queued before this point must wait — see the clip_ready gate in the
+    // command pump (a copy detected between process start and channel Ready
+    // used to fail with "clipboard channel is not in Ready state").
+    let mut clip_ready = false;
+
+    // Decouple frame delivery from this thread so a burst of graphics updates
+    // (fast scrolling) can never block socket reads or input handling.
+    let generation = params.frame_generation.load(Ordering::SeqCst) as u32;
+    let pump = emitter.map(|emitter| {
+        FramePump::spawn(
+            emitter.clone(),
+            Arc::clone(&params.frame_generation),
+            Arc::clone(&params),
+        )
+    });
+
+    let activation_factory = connection_result.activation_factory.clone();
+    let mut seq_counter: u32 = 0;
+    // Each dirty rectangle arriving from IronRDP is encoded and pushed
+    // immediately — no 30fps throttle, no batching across unrelated updates.
+    // If the session-private frame queue is temporarily full, individual tiles
+    // are dropped; later updates or an eventual full-screen repaint recover
+    // them. This matches RemoteX's `ImagePatch → encode → emit` cadence and
+    // cuts the 33ms+ latency that was the root cause of "stuttering" on any
+    // continuous repaint (scrolling, animation, video).
+    let mut clipboard: Option<arboard::Clipboard> = None;
+    let mut last_clip_poll = Instant::now() - Duration::from_secs(1);
+    let mut last_sent_text: Option<String> = None;
+    let mut last_poll_error: Option<String> = None;
+
+    // ---- file clipboard state (Windows-native path; text path untouched) ----
+    // Outbound: files we advertised to the remote, keyed by list index.
+    let mut outbound = crate::clip_transfer::OutboundTable::new();
+    let mut stream_index = crate::clip_transfer::StreamIndexMap::new();
+    // What our last local CF_HDROP snapshot looked like (sorted joined
+    // paths), so the 300ms poll only advertises on a real change.
+    let mut last_local_files: Option<String> = None;
+    // Echo guard: the joined snapshot written by our own Publish event. When
+    // the poll reads it back, it must not re-advertise to the remote (the
+    // remote just pasted those files; echoing them re-enters its clipboard).
+    let mut suppress_publish_echo: Option<String> = None;
+    // Event-driven clipboard changes (Windows: WM_CLIPBOARDUPDATE watcher;
+    // other platforms: no events, the timed poll below keeps working).
+    let (clip_watch_tx, clip_watch_rx) = std::sync::mpsc::channel::<crate::clip_watch::ClipboardEvent>();
+    let _watcher = crate::clip_watch::spawn(clip_watch_tx);
+    // True once the watcher reported a failure: fall back to poll-only.
+    let mut watcher_failed = false;
+    // Clipboard access is paused until this instant after each publish
+    // (see the quiet-window comment at the poll site).
+    let mut publish_quiet_until: Option<Instant> = None;
+    // ---- deferred-offer plumbing ----
+    // Legacy render-pull channel: nothing sends on it anymore (the render
+    // never blocks); the drain below keeps any stray sender harmless.
+    let (_render_pull_tx, render_pull_rx) =
+        std::sync::mpsc::channel::<()>();
+    // True between arming the delayed offer and the background pull's
+    // publish; while set, a completed download replaces the delayed entry
+    // with the real HDROP (mark_background_published).
+    let mut awaiting_render = false;
+    // stream ids for downloads; odd numbers so they can never collide with
+    // anything the server picks (server-chosen ids are echoed verbatim).
+    let mut next_stream_id: u32 = 1;
+    let (file_events_tx, file_events_rx) = std::sync::mpsc::sync_channel::<crate::clip_transfer::TransferEvent>(32);
+    let (file_req_tx, file_req_rx) = std::sync::mpsc::sync_channel::<ironrdp_cliprdr::pdu::FileContentsRequest>(64);
+    let staging_dir = std::env::temp_dir().join(format!("dbx-rdp-clip-{}", params.connection_id));
+    let _ = std::fs::create_dir_all(&staging_dir);
+    let transfer = crate::clip_transfer::spawn_download_thread(
+        staging_dir,
+        file_events_tx,
+        file_req_tx,
+    );
+    let (virtual_reader, mut virtual_bridge) = crate::clip_transfer::VirtualTransferBridge::new(Duration::from_secs(30));
+    let mut virtual_generation = 0u64;
+    let mut fallback_descriptors = Vec::new();
+    let (virtual_failure_tx, virtual_failure_rx) = std::sync::mpsc::sync_channel::<u64>(1);
+    struct ClipboardSessionGuard;
+    impl Drop for ClipboardSessionGuard {
+        fn drop(&mut self) {
+            #[cfg(windows)]
+            crate::clip_owner::cancel_virtual(0);
+        }
+    }
+    let _clipboard_session = ClipboardSessionGuard;
+    let mut apply_pending: Option<((u16, u16), Instant)> = None;
+
     // P3b: async select! 主循环。四路事件驱动 — 没有固定 poll 间隔。
     let mut clipboard_interval = tokio::time::interval(Duration::from_secs(1));
-    // spawn_blocking 包装 read_pdu — 1ms timeout 让它几乎立即返回，
-    // 但 spawn_blocking 让 select! 主线程能同时响应 shutdown/commands。
+
     loop {
-        // 先跑 spawn_blocking 发起 read_pdu，然后用 select! 同时等：
-        // shutdown（立即退出）、commands（立即 drain 输入）、clipboard tick、read_pdu 返回。
-        let read_pdu_future = tokio::task::spawn_blocking({
-            let f = framed.clone();
-            move || f.lock().unwrap().read_pdu()
-        });
-        // apply_pending timeout 在每轮最开始检查（跟原来位置一致）
+        // apply_pending timeout 每轮开头检查
         if apply_pending.is_some_and(|(_, deadline)| Instant::now() >= deadline) {
             params.dynamic_resize.store(0, Ordering::Relaxed);
             emit_resize_fallback(emitter, params, "DisplayControl activation timed out");
             return SessionEnd::ApplySize;
         }
 
+        // spawn_blocking 发起 read_pdu — 1ms timeout 让它几乎立即返回，
+        // 但 spawn_blocking 让 select! 主线程在它返回前能先处理 shutdown/commands。
+        let read_pdu_future = tokio::task::spawn_blocking({
+            let f = framed.clone();
+            move || f.lock().unwrap().read_pdu()
+        });
+
         tokio::select! {
-            // ---- shutdown：用户点了断开 ----
+            // ---- 1) shutdown：用户点了断开 ----
             _ = shutdown.recv() => {
                 return SessionEnd::UserRequested;
             }
 
-            // ---- commands：前端鼠标/键盘事件到达，立即 drain + MOVE 去重 ----
+            // ---- 2) commands：前端鼠标/键盘/resize 事件到达 ----
             Some(first_cmd) = commands.recv() => {
-                let mut batch: Vec<SessionCommand> = Vec::with_capacity(32);
-                batch.push(first_cmd);
-                // 批量 drain — 高频 burst 事件一起处理
-                while let Ok(cmd) = commands.try_recv() {
-                    batch.push(cmd);
-                }
-                let mut index = 0usize;
-                while index < batch.len() {
-                    let is_move = matches!(&batch[index], SessionCommand::Input(kind) if is_pure_mouse_move(kind));
-                    if is_move {
-                        while index + 1 < batch.len()
-                            && matches!(&batch[index + 1], SessionCommand::Input(kind) if is_pure_mouse_move(kind))
-                        { index += 1; }
-                    }
-                    match &batch[index] {
-                        SessionCommand::Input(kind) => {
-                            if let crate::frame::InputKind::PullFiles = kind {
-                                crate::diag::note("workbench: pull-remote-files button");
-                                let _ = params.clip_tx.try_send(crate::clipboard::ClipCommand::OfferRemoteFiles);
-                                params.file_retry_attempt.store(0, Ordering::Relaxed);
-                                let dynamic = params.remote_file_format.load(Ordering::Relaxed);
-                                let format = ironrdp_cliprdr::pdu::ClipboardFormatId::new(if dynamic == 0 { 15 } else { dynamic });
-                                let mut fg = framed.lock().unwrap();
-                                clip_op!(&mut active_stage, &mut fg, "cliprdr initiate_paste(pull button)",
-                                    |cliprdr: &mut ironrdp_cliprdr::CliprdrClient| cliprdr.initiate_paste(format));
-                            }
-                            if let Some(events) = input_to_fastpath(kind) {
-                                match active_stage.process_fastpath_input(&mut **image.write().unwrap(), &events) {
-                                    Ok(outputs) => {
-                                        let mut fg = framed.lock().unwrap();
-                                        if let Err(error) = drive_response_frames(&mut fg, outputs) {
-                                            return SessionEnd::Lost(error);
-                                        }
-                                    }
-                                    Err(error) => tracing::warn!("input processing failed: {error}"),
-                                }
-                            }
-                        }
-                        SessionCommand::Resize { width, height } => {
-                            let (w, h) = (*width, *height);
-                            let current = (image.width(), image.height());
-                            if (w, h) == current { index += 1; continue; }
-                            if params.dynamic_resize.load(Ordering::Relaxed) == 0 { index += 1; continue; }
-                            params.width.store(w, Ordering::Relaxed);
-                            params.height.store(h, Ordering::Relaxed);
-                            match active_stage.encode_resize(u32::from(w), u32::from(h), None, None) {
-                                Some(Ok(frames)) => {
-                                    params.resize_pending.store(1, Ordering::Relaxed);
-                                    let mut fg = framed.lock().unwrap();
-                                    if let Err(e) = fg.write_all(&frames) { return SessionEnd::Lost(format!("resize write: {e}")); }
-                                    tracing::info!("DisplayControl resize requested: {w}x{h}");
-                                }
-                                Some(Err(error)) => {
-                                    params.dynamic_resize.store(0, Ordering::Relaxed);
-                                    tracing::warn!("DisplayControl resize failed: {error}; reconnecting");
-                                    return SessionEnd::ResizeFallback(format!("{error}"));
-                                }
-                                None => {
-                                    params.dynamic_resize.store(0, Ordering::Relaxed);
-                                    tracing::info!("DisplayControl unavailable; reconnecting at size {w}x{h}");
-                                    return SessionEnd::ResizeFallback("display control unavailable".to_string());
-                                }
-                            }
-                        }
-                        SessionCommand::ApplySize { width, height, scale } => {
-                            let requested = (*width, *height);
-                            params.width.store(*width, Ordering::Relaxed);
-                            params.height.store(*height, Ordering::Relaxed);
-                            if let Some(percent) = (*scale).map(|p| p.clamp(100, 500)) {
-                                if percent != params.scale.load(Ordering::Relaxed) {
-                                    params.scale.store(percent, Ordering::Relaxed);
-                                    tracing::info!("remote scale change to {percent}%; reopening session");
-                                    if let Some(emitter) = emitter {
-                                        let _ = emitter.event(frame::STATUS_EVENT, frame::status_payload(&params.connection_id, "resizing", Some(serde_json::json!({"scale": percent}))));
-                                    }
-                                    return SessionEnd::ApplySize;
-                                }
-                            }
-                            if requested == (image.width(), image.height()) && apply_pending.is_none() {
-                                if let Some(emitter) = emitter {
-                                    let _ = emitter.event(frame::DESKTOP_EVENT, serde_json::json!({"connectionId": params.connection_id, "width": width, "height": height, "resizeAck": true}));
-                                    let _ = emitter.event(frame::STATUS_EVENT, frame::status_payload(&params.connection_id, "connected", None));
-                                }
-                                index += 1; continue;
-                            }
-                            params.resize_pending.store(1, Ordering::Relaxed);
-                            if let Some(emitter) = emitter { let _ = emitter.event(frame::STATUS_EVENT, frame::status_payload(&params.connection_id, "resizing", None)); }
-                            match active_stage.encode_resize(u32::from(*width), u32::from(*height), None, None) {
-                                Some(Ok(frames)) => {
-                                    let mut fg = framed.lock().unwrap();
-                                    if let Err(e) = fg.write_all(&frames) { return SessionEnd::Lost(format!("resize write: {e}")); }
-                                    apply_pending = Some((requested, Instant::now() + Duration::from_secs(8)));
-                                }
-                                _ => {
-                                    params.dynamic_resize.store(0, Ordering::Relaxed);
-                                    emit_resize_fallback(emitter, params, "DisplayControl unavailable or rejected request");
-                                    return SessionEnd::ApplySize;
-                                }
-                            }
-                        }
-                    }
+        // never delays the current one behind per-event processing.
+        let mut batch: Vec<SessionCommand> = Vec::with_capacity(32);
+        while let Ok(command) = commands.try_recv() {
+            batch.push(command);
+        }
+        let mut index = 0usize;
+        while index < batch.len() {
+            // Only a pure MOVE is replaceable. Button transitions, wheel
+            // events, and a MOVE combined with another flag are semantic input
+            // and must retain their order.
+            let is_move = matches!(&batch[index], SessionCommand::Input(kind) if is_pure_mouse_move(kind));
+            if is_move {
+                while index + 1 < batch.len()
+                    && matches!(&batch[index + 1], SessionCommand::Input(kind) if is_pure_mouse_move(kind))
+                {
                     index += 1;
                 }
             }
+            match &batch[index] {
+                SessionCommand::Input(kind) => {
+                    let mut fg = framed.lock().unwrap();
+                    if let crate::frame::InputKind::PullFiles = kind {
+                        // Workbench "pull remote files" button: re-run the
+                        // deferred arm + background pull. A folder copy whose
+                        // server-side render arrived late becomes fetchable
+                        // with one explicit click instead of re-copying.
+                        crate::diag::note("workbench: pull-remote-files button");
+                        let _ = params.clip_tx.try_send(
+                            crate::clipboard::ClipCommand::OfferRemoteFiles,
+                        );
+                        // A fresh retry ladder: the previous one may have
+                        // exhausted itself while the server was still busy.
+                        params.file_retry_attempt.store(0, Ordering::Relaxed);
+                        let dynamic = params.remote_file_format.load(Ordering::Relaxed);
+                        let format = ironrdp_cliprdr::pdu::ClipboardFormatId::new(if dynamic == 0 {
+                            15
+                        } else {
+                            dynamic
+                        });
+                        clip_op!(
+                            &mut active_stage,
+                            &mut fg,
+                            "cliprdr initiate_paste(pull button)",
+                            |cliprdr: &mut ironrdp_cliprdr::CliprdrClient| cliprdr.initiate_paste(format)
+                        );
+                    }
+                    if let Some(events) = input_to_fastpath(kind) {
+                        match active_stage.process_fastpath_input(&mut **image.write().unwrap(), &events) {
+                            Ok(outputs) => {
+                                if let Err(error) = drive_response_frames(&mut fg, outputs) {
+                                    return SessionEnd::Lost(error);
+                                }
+                            }
+                            Err(error) => tracing::warn!("input processing failed: {error}"),
+                        }
+                    }
+                }
+                SessionCommand::Resize { width, height } => {
+                    let (width, height) = (*width, *height);
+                    let current = (image.width(), image.height());
+                    if (width, height) == current {
+                        index += 1;
+                        continue;
+                    }
+                    if params.dynamic_resize.load(Ordering::Relaxed) == 0 {
+                        tracing::debug!("resize ignored: session is pinned to a fixed size");
+                        index += 1;
+                        continue;
+                    }
+                    params.width.store(width, Ordering::Relaxed);
+                    params.height.store(height, Ordering::Relaxed);
+                    match active_stage.encode_resize(u32::from(width), u32::from(height), None, None) {
+                        Some(Ok(frames)) => {
+                            params.resize_pending.store(1, Ordering::Relaxed);
+                            let mut fg = framed.lock().unwrap();
+                            if let Err(e) = fg.write_all(&frames) {
+                                return SessionEnd::Lost(format!("resize write: {e}"));
+                            }
+                            tracing::info!("DisplayControl resize requested: {width}x{height}");
+                        }
+                        Some(Err(error)) => {
+                            // One reconnect at the new size, then pin: a server
+                            // that refuses DisplayControl must not be re-dialed
+                            // forever (each retry re-triggers a UI resize).
+                            params.dynamic_resize.store(0, Ordering::Relaxed);
+                            tracing::warn!("DisplayControl resize failed: {error}; reconnecting once with new size");
+                            return SessionEnd::ResizeFallback(format!("{error}"));
+                        }
+                        None => {
+                            params.dynamic_resize.store(0, Ordering::Relaxed);
+                            tracing::info!("DisplayControl unavailable; reconnecting once with size {width}x{height}");
+                            return SessionEnd::ResizeFallback("display control unavailable".to_string());
+                        }
+                    }
+                }
+                SessionCommand::ApplySize { width, height, scale } => {
+                    let requested = (*width, *height);
+                    params.width.store(*width, Ordering::Relaxed);
+                    params.height.store(*height, Ordering::Relaxed);
+                    if let Some(percent) = (*scale).map(|percent| percent.clamp(100, 500)) {
+                        if percent != params.scale.load(Ordering::Relaxed) {
+                            // Size and DPI are saved before one fresh handshake;
+                            // no later command in this batch can be lost.
+                            params.scale.store(percent, Ordering::Relaxed);
+                            tracing::info!("remote scale change to {percent}%; reopening session");
+                            if let Some(emitter) = emitter {
+                                let _ = emitter.event(frame::STATUS_EVENT, frame::status_payload(&params.connection_id, "resizing", Some(serde_json::json!({"scale": percent}))));
+                            }
+                            return SessionEnd::ApplySize;
+                        }
+                    }
+                    if requested == (image.width(), image.height()) && apply_pending.is_none() {
+                        if let Some(emitter) = emitter {
+                            let _ = emitter.event(frame::DESKTOP_EVENT, serde_json::json!({
+                                "connectionId": params.connection_id, "width": width, "height": height, "resizeAck": true
+                            }));
+                            let _ = emitter.event(frame::STATUS_EVENT, frame::status_payload(&params.connection_id, "connected", None));
+                        }
+                        index += 1;
+                        continue;
+                    }
+                    params.resize_pending.store(1, Ordering::Relaxed);
+                    if let Some(emitter) = emitter {
+                        let _ = emitter.event(frame::STATUS_EVENT, frame::status_payload(&params.connection_id, "resizing", None));
+                    }
+                    match active_stage.encode_resize(u32::from(*width), u32::from(*height), None, None) {
+                        Some(Ok(frames)) => {
+                            let mut fg = framed.lock().unwrap();
+                            if let Err(error) = fg.write_all(&frames) {
+                                return SessionEnd::Lost(format!("resize write: {error}"));
+                            }
+                            apply_pending = Some((requested, Instant::now() + Duration::from_secs(8)));
+                        }
+                        _ => {
+                            params.dynamic_resize.store(0, Ordering::Relaxed);
+                            emit_resize_fallback(emitter, params, "DisplayControl unavailable or rejected request");
+                            return SessionEnd::ApplySize;
+                        }
+                    }
+                }
+            }
+            index += 1;
+        }
 
-            // ---- read_pdu：IronRDP 解码 → process → GraphicsUpdate 立即编码 push ----
+        // ---- 3) read_pdu：IronRDP 解码 → process → GraphicsUpdate 立即编码 push ----
             pdu_res = read_pdu_future => {
                 // spawn_blocking 返回 Result<Result<(action, payload), Error>, JoinError>
                 let Ok(inner) = pdu_res else {
@@ -607,10 +1161,7 @@ fn wait_for_retry(commands: &mpsc::Receiver<SessionCommand>, shutdown: &mpsc::Re
                                                         let _ = emitter.event(frame::DESKTOP_EVENT, serde_json::json!({"connectionId": params.connection_id, "width": desktop.0, "height": desktop.1, "generation": generation, "resizeAck": had_resize}));
                                                     }
                                                 }
-                                                Err(error) if apply_pending.is_some() => {
-                                                    emit_resize_fallback(emitter, params, &error);
-                                                    return SessionEnd::ApplySize;
-                                                }
+                                                Err(error) if apply_pending.is_some() => { emit_resize_fallback(emitter, params, &error); return SessionEnd::ApplySize; }
                                                 Err(error) => return SessionEnd::Lost(error),
                                             }
                                         }
@@ -622,107 +1173,624 @@ fn wait_for_retry(commands: &mpsc::Receiver<SessionCommand>, shutdown: &mpsc::Re
                         }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => {
-                        // 1ms timeout 正常返回 — 没有新 PDU，继续 select! 下一轮
+                        // 1ms timeout — 没有新 PDU，正常返回
                     }
                     Err(e) => {
-                        if shutdown.try_recv().is_ok() { return SessionEnd::UserRequested; }
+                        let _ = shutdown.try_recv(); // 已在 select! 第一路处理过
                         return SessionEnd::Lost(format!("read failed: {e}"));
                     }
                 }
             }
 
-            // ---- clipboard 本地轮询：每秒一次 + clip_rx/file_events 批量 drain ----
+            // ---- 4) clipboard 本地轮询：每秒一次 + 批量 drain clip/file/transfer ----
             _ = clipboard_interval.tick() => {
-                // clip_rx 批量 drain（保持原逻辑）
-                while let Ok(command) = clip_rx.try_recv() {
-                    use crate::clipboard::ClipCommand;
-                    if !clip_ready {
-                        match command { ClipCommand::AdvertiseText | ClipCommand::ClipboardReady => {}, _ => continue }
+                let mut fg = framed.lock().unwrap();
+        // pushes immediately above. Queue backpressure is handled inside
+        // `emit_dirty_rect` (drop tiles when the session queue is temporarily
+        // full).
+
+        // Clipboard pump: commands queued by the CLIPRDR backend.
+        while let Ok(command) = clip_rx.try_recv() {
+            use crate::clipboard::ClipCommand;
+            // File/remote-paste traffic before the channel reached Ready
+            // would only error out ("not in Ready state"); drop it here and
+            // re-run the local clipboard once ClipboardReady arrives.
+            if !clip_ready {
+                match command {
+                    ClipCommand::AdvertiseText | ClipCommand::ClipboardReady => {}
+                    _ => continue,
+                }
+            }
+            match command {
+                ClipCommand::ClipboardReady => {
+                    clip_ready = true;
+                    crate::diag::note("session loop: clipboard channel Ready; file ops unblocked");
+                    // Re-read the local clipboard now: files copied during
+                    // the handshake were skipped above.
+                    read_local_clipboard(
+                        &mut clipboard,
+                        &mut last_sent_text,
+                        &mut last_poll_error,
+                        &mut last_local_files,
+                        &mut suppress_publish_echo,
+                        &params.clip_tx,
+                        &mut active_stage,
+                        &mut fg,
+                    );
+                }
+                ClipCommand::SendFormatListResponse => {
+                    // FormatListResponse is sent automatically by the crate when it
+                    // receives a FormatList from the server. No manual action needed.
+                    crate::diag::note("session loop: FormatListResponse (auto-handled by crate)");
+                }
+                ClipCommand::AdvertiseText => {
+                    if let Some(text) = clipboard.as_mut().and_then(|c| c.get_text().ok()) {
+                        if last_sent_text.as_deref() != Some(text.as_str()) {
+                            last_sent_text = Some(text);
+                        }
                     }
-                    let mut fg = framed.lock().unwrap();
-                    match command {
-                        ClipCommand::ClipboardReady => {
-                            clip_ready = true;
-                            crate::diag::note("session loop: clipboard channel Ready");
-                            read_local_clipboard(&mut clipboard, &mut last_sent_text, &mut last_poll_error, &mut last_local_files, &mut suppress_publish_echo, &params.clip_tx, &mut active_stage, &mut fg);
-                        }
-                        ClipCommand::SendFormatListResponse => {
-                            crate::diag::note("session loop: FormatListResponse (auto-handled)");
-                        }
-                        ClipCommand::AdvertiseText => {
-                            if let Some(text) = clipboard.as_mut().and_then(|c| c.get_text().ok()) {
-                                if last_sent_text.as_deref() != Some(text.as_str()) { last_sent_text = Some(text); }
+                    clip_op!(
+                        &mut active_stage,
+                        &mut fg,
+                        "cliprdr initiate_copy",
+                        |cliprdr: &mut ironrdp_cliprdr::CliprdrClient| cliprdr
+                            .initiate_copy(&crate::clipboard::supported_clipboard_formats())
+                    );
+                }
+                ClipCommand::SendText(format_id) => {
+                    // 16 = CF_LOCALE: a 4-byte little-endian LCID. Windows
+                    // asks for it before converting non-Unicode text; refusing
+                    // it breaks the paste, so answer with the system locale.
+                    let response = if format_id == 16 {
+                        // zh-CN (this deployment is a Chinese Windows host).
+                        // We only advertise CF_UNICODETEXT, so this request is
+                        // rare; answering keeps a strict server from failing
+                        // the whole paste instead of ignoring one format.
+                        let lcid = 0x0804u32;
+                        ironrdp_cliprdr::pdu::FormatDataResponse::new_data(lcid.to_le_bytes().to_vec())
+                    } else {
+                        clipboard
+                            .as_mut()
+                            .and_then(|c| c.get_text().ok())
+                            .map(|text| ironrdp_cliprdr::pdu::FormatDataResponse::new_unicode_string(&text))
+                            .unwrap_or_else(ironrdp_cliprdr::pdu::FormatDataResponse::new_error)
+                    };
+                    clip_op!(
+                        &mut active_stage,
+                        &mut fg,
+                        "cliprdr submit_format_data",
+                        |cliprdr: &mut ironrdp_cliprdr::CliprdrClient| cliprdr
+                            .submit_format_data(ironrdp_core::IntoOwned::into_owned(response))
+                    );
+                }
+                ClipCommand::LocalFilesSuperseded => {
+                    // Remote clipboard moved on: drop the dedupe key and the
+                    // outbound handles so a later re-copy re-advertises.
+                    last_local_files = None;
+                    outbound.replace(Vec::new());
+                    virtual_bridge.begin_generation(0, None);
+                    #[cfg(windows)]
+                    crate::clip_owner::cancel_virtual(virtual_generation);
+                }
+                ClipCommand::RefuseFormat(format_id) => {
+                    // A format we do not carry (e.g. FileNameW probed by
+                    // Explorer during a file paste): clean CB_RESPONSE_FAIL
+                    // so the remote skips it instead of stalling the paste.
+                    crate::diag::note(&format!("refusing format #{format_id}"));
+                    clip_op!(
+                        &mut active_stage,
+                        &mut fg,
+                        "cliprdr submit_format_data(refuse)",
+                        |cliprdr: &mut ironrdp_cliprdr::CliprdrClient| cliprdr
+                            .submit_format_data(ironrdp_cliprdr::pdu::OwnedFormatDataResponse::new_error())
+                    );
+                }
+                ClipCommand::OfferRemoteFiles => {
+                    // Echo guard: right after a local paste rendered our
+                    // deferred data, the server announces the clipboard
+                    // change back at us (the paste itself changed the remote
+                    // session's clipboard). Re-arming would EmptyClipboard
+                    // and destroy the data the user just pasted with — the
+                    // observed "wrote 3 files, clipboard ends up empty".
+                    // Skip re-arm while our render output is live; the next
+                    // genuine remote copy clears it via a new offer.
+                    if crate::clip_owner::render_recent(3000) {
+                        crate::diag::note("session loop: skipping re-arm (echo after our own render)");
+                        continue;
+                    }
+                    // Delayed offer + background pull (zero-block render).
+                    // The delayed CF_HDROP keeps Paste enabled; the
+                    // background pull (retry ladder for wave-1 FAILs,
+                    // re-armed on the wave-2 announcement) stages the real
+                    // files and publishes the real HDROP the moment the
+                    // server cooperates. WM_RENDERFORMAT never blocks: it
+                    // serves the staged data or an empty drop instantly.
+                    crate::diag::note("session loop: arming deferred file offer");
+                    // Do not publish an empty CF_HDROP placeholder. Publish
+                    // metadata once it arrives; first paste then reads bytes.
+                    {
+                        virtual_bridge.begin_generation(0, None);
+                        #[cfg(windows)]
+                        crate::clip_owner::cancel_virtual(virtual_generation);
+                        awaiting_render = true;
+                        let dynamic = params.remote_file_format.load(Ordering::Relaxed);
+                        let format = ironrdp_cliprdr::pdu::ClipboardFormatId::new(if dynamic == 0 {
+                            15
+                        } else {
+                            dynamic
+                        });
+                        crate::diag::note(&format!(
+                            "background pull: initiate_paste on format #{}",
+                            dynamic
+                        ));
+                        clip_op!(
+                            &mut active_stage,
+                        &mut fg,
+                            "cliprdr initiate_paste(background)",
+                            |cliprdr: &mut ironrdp_cliprdr::CliprdrClient| cliprdr.initiate_paste(format)
+                        );
+                    }
+                }
+                ClipCommand::FetchRemoteText => {
+                    // Request the exact text format id the server advertised
+                    // (dynamic under long format names); fall back to
+                    // CF_UNICODETEXT only when none was recorded yet.
+                    let dynamic = params.remote_text_format.load(Ordering::Relaxed);
+                    let format = ironrdp_cliprdr::pdu::ClipboardFormatId::new(if dynamic == 0 {
+                        13
+                    } else {
+                        dynamic
+                    });
+                    clip_op!(
+                        &mut active_stage,
+                        &mut fg,
+                        "cliprdr initiate_paste",
+                        |cliprdr: &mut ironrdp_cliprdr::CliprdrClient| cliprdr.initiate_paste(format)
+                    );
+                }
+                ClipCommand::RetryPaste { format_id, attempt } => {
+                    // Windows servers render file-list data lazily: the
+                    // first FormatDataRequest right after a copy frequently
+                    // comes back CB_RESPONSE_FAIL. Folder copies in
+                    // particular announce in two waves: the immediate
+                    // prelude (no FileGroupDescriptorW — every request
+                    // FAILs) and the full descriptor announcement tens of
+                    // seconds later, once the server-side Explorer finished
+                    // enumerating the directory. So: keep retrying through
+                    // the whole 30s render window rather than giving up
+                    // after a fixed count; the second wave makes it succeed
+                    // (verified live: folder pull succeeded 80s late).
+                    if attempt >= 30 {
+                        crate::diag::note(&format!(
+                            "file paste format #{format_id} failed after {attempt} attempts; giving up"
+                        ));
+                    } else {
+                        // 800ms growing to ~2s, capped; the loop exits early
+                        // the moment a wave-2 announcement succeeds.
+                        let delay = (800u64 + u64::from(attempt) * 50).min(2000);
+                        std::thread::sleep(Duration::from_millis(delay));
+                        crate::diag::note(&format!(
+                            "file paste format #{format_id} attempt {} -> retry",
+                            attempt + 1
+                        ));
+                        clip_op!(
+                            &mut active_stage,
+                        &mut fg,
+                            "cliprdr initiate_paste(retry)",
+                            |cliprdr: &mut ironrdp_cliprdr::CliprdrClient| cliprdr.initiate_paste(
+                                ironrdp_cliprdr::pdu::ClipboardFormatId::new(format_id)
+                            )
+                        );
+                    }
+                }
+                ClipCommand::RemoteText(text) => {
+                    if clipboard.is_none() {
+                        clipboard = arboard::Clipboard::new().ok();
+                    }
+                    let length = text.len();
+                    match clipboard.as_mut() {
+                        Some(handle) => match handle.set_text(text.as_str()) {
+                            Ok(()) => {
+                                // Treat it as already advertised so the local
+                                // poll does not echo the remote's own copy
+                                // straight back to the server.
+                                last_sent_text = Some(text);
+                                crate::diag::note(&format!("remote text set locally len={length}"));
                             }
-                            clip_op!(&mut active_stage, &mut fg, "cliprdr initiate_copy",
-                                |cliprdr: &mut ironrdp_cliprdr::CliprdrClient| cliprdr.initiate_copy(&crate::clipboard::supported_clipboard_formats()));
-                        }
-                        ClipCommand::SendText(format_id) => {
-                            let response = if format_id == 16 {
-                                let lcid = 0x0804u32;
-                                ironrdp_cliprdr::pdu::FormatDataResponse::new_data(lcid.to_le_bytes().to_vec())
-                            } else {
-                                clipboard.as_mut().and_then(|c| c.get_text().ok()).map(|text| ironrdp_cliprdr::pdu::FormatDataResponse::new_unicode_string(&text))
-                                    .unwrap_or_else(ironrdp_cliprdr::pdu::FormatDataResponse::new_error)
-                            };
-                            clip_op!(&mut active_stage, &mut fg, "cliprdr submit_format_data",
-                                |cliprdr: &mut ironrdp_cliprdr::CliprdrClient| cliprdr.submit_format_data(ironrdp_core::IntoOwned::into_owned(response)));
-                        }
-                        ClipCommand::LocalFilesSuperseded => {
-                            last_local_files = None; outbound.replace(Vec::new());
-                            virtual_bridge.begin_generation(0, None);
-                            #[cfg(windows)] crate::clip_owner::cancel_virtual(virtual_generation);
-                        }
-                        ClipCommand::RefuseFormat(format_id) => {
-                            crate::diag::note(&format!("refusing format #{format_id}"));
-                            clip_op!(&mut active_stage, &mut fg, "cliprdr submit_format_data(refuse)",
-                                |cliprdr: &mut ironrdp_cliprdr::CliprdrClient| cliprdr.submit_format_data(ironrdp_cliprdr::pdu::OwnedFormatDataResponse::new_error()));
-                        }
-                        ClipCommand::OfferRemoteFiles => {
-                            if crate::clip_owner::render_recent(3000) {
-                                crate::diag::note("skipping re-arm (echo after our own render)");
-                                continue;
+                            Err(error) => crate::diag::note(&format!("remote text set FAILED: {error}")),
+                        },
+                        None => crate::diag::note(&format!("remote text len={length} DROPPED: no arboard handle")),
+                    }
+                }
+                ClipCommand::FetchRemoteFiles(format_id) => {
+                    // Ask the server for its FileGroupDescriptorW; the
+                    // response is intercepted by Cliprdr and lands in
+                    // on_remote_file_list -> RemoteFileList below.
+                    let format = ironrdp_cliprdr::pdu::ClipboardFormatId::new(format_id);
+                    clip_op!(
+                        &mut active_stage,
+                        &mut fg,
+                        "cliprdr initiate_paste(files)",
+                        |cliprdr: &mut ironrdp_cliprdr::CliprdrClient| cliprdr.initiate_paste(format)
+                    );
+                }
+                ClipCommand::RemoteFileList { descriptors, data_id } => {
+                    virtual_generation = virtual_generation.saturating_add(1);
+                    let generation = virtual_generation;
+                    virtual_bridge.begin_generation(generation, data_id);
+                    fallback_descriptors = descriptors.clone();
+                    #[cfg(windows)]
+                    {
+                        let entries = descriptors.iter().map(|d| crate::clip_virtual::VirtualFileEntry {
+                            name: d.name.clone(), relative_path: d.relative_path.clone(), size: d.file_size.unwrap_or(0),
+                            is_directory: d.attributes.is_some_and(|a| a.contains(ironrdp_cliprdr::pdu::ClipboardFileAttributes::DIRECTORY)),
+                        }).collect();
+                        let reader = virtual_reader.clone();
+                        let failures = virtual_failure_tx.clone();
+                        // Unknown lengths use the compatible staging path;
+                        // never label an unknown file as a successful empty file.
+                        if descriptors.iter().all(|d| d.file_size.is_some() || d.attributes.is_some_and(|a| a.contains(ironrdp_cliprdr::pdu::ClipboardFileAttributes::DIRECTORY))) {
+                            if let Ok(source) = crate::clip_virtual::VirtualClipboard::new(entries, move |index, position, length| {
+                                let result = reader.read(generation, index, position, length);
+                                if result.is_err() { let _ = failures.try_send(generation); }
+                                result
+                            }) {
+                                if crate::clip_owner::offer_virtual(generation, source) {
+                                    awaiting_render = false;
+                                    continue;
+                                }
                             }
-                            crate::diag::note("arming deferred file offer");
-                            virtual_bridge.begin_generation(0, None);
-                            #[cfg(windows)] crate::clip_owner::cancel_virtual(virtual_generation);
-                            awaiting_render = true;
-                            let dynamic = params.remote_file_format.load(Ordering::Relaxed);
-                            let format = ironrdp_cliprdr::pdu::ClipboardFormatId::new(if dynamic == 0 { 15 } else { dynamic });
-                            clip_op!(&mut active_stage, &mut fg, "cliprdr initiate_paste(remote files deferred)",
-                                |cliprdr: &mut ironrdp_cliprdr::CliprdrClient| cliprdr.initiate_paste(format));
-                            params.file_retry_attempt.store(0, Ordering::Relaxed);
                         }
-                        ClipCommand::OfferText(text) => {
-                            last_sent_text = Some(text.clone());
-                            suppress_publish_echo = Some(text);
-                            outbound.replace(Vec::new());
-                            clip_op!(&mut active_stage, &mut fg, "cliprdr advertise_text",
-                                |cliprdr: &mut ironrdp_cliprdr::CliprdrClient| cliprdr.advertise_text(std::sync::Arc::new(text.into_bytes()), ironrdp_cliprdr::pdu::ClipboardFormatId::CF_UNICODETEXT));
+                    }
+                    // Remote copied files: allocate (stream_id, lindex) pairs,
+                    // then hand the download thread everything it needs to
+                    // drive the chunk ladder.
+                    let mut entries = Vec::with_capacity(descriptors.len());
+                    for (i, descriptor) in descriptors.iter().enumerate() {
+                        let stream_id = next_stream_id;
+                        next_stream_id = next_stream_id.wrapping_add(2).max(1);
+                        let index = i32::try_from(i).unwrap_or(0);
+                        stream_index.assign(stream_id, index);
+                        entries.push((stream_id, index, descriptor.clone()));
+                    }
+                    let count = entries.len();
+                    let _ = transfer.send(crate::clip_transfer::TransferCommand::Download(entries));
+                    crate::diag::note(&format!("file download started: {count} file(s)"));
+                }
+                ClipCommand::AdvertiseLocalFiles(roots) => {
+                    // Snapshot arrived from the poll: dedupe, expand, announce.
+                    let joined = roots
+                        .iter()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    if last_local_files.as_deref() == Some(joined.as_str()) {
+                        // Same file set already advertised; skip.
+                    } else {
+                        match crate::clip_files::build_descriptors(&roots) {
+                            Ok(files) if files.is_empty() => {}
+                            Ok(files) => {
+                                let count = files.len();
+                                let descriptors: Vec<ironrdp_cliprdr::pdu::FileDescriptor> =
+                                    files.iter().map(|f| f.descriptor.clone()).collect();
+                                outbound.replace(files);
+                                last_local_files = Some(joined);
+                                clip_op!(
+                                    &mut active_stage,
+                        &mut fg,
+                                    "cliprdr initiate_file_copy",
+                                    |cliprdr: &mut ironrdp_cliprdr::CliprdrClient| cliprdr
+                                        .initiate_file_copy(descriptors.clone())
+                                );
+                                crate::diag::note(&format!("advertised {count} local file(s) to remote"));
+                            }
+                            Err(error) => {
+                                crate::diag::note(&format!("build_descriptors failed: {error}"));
+                            }
                         }
                     }
                 }
-                // Clipboard watcher events + local poll（保留原逻辑）
-                while let Ok(_evt) = clip_watch_rx.try_recv() { /* watcher 事件已通过 clip_rx 转进来，这里不处理 */ }
-                let _ = poll_local_clipboard(
-                    &mut clipboard, &mut last_sent_text, &mut last_poll_error, &mut last_local_files,
-                    &mut suppress_publish_echo, &params.clip_tx, &mut active_stage, &mut framed.lock().unwrap(),
-                    &mut outbound, &publish_quiet_until, &watcher_failed, params,
-                    &mut virtual_bridge, &mut virtual_generation,
-                    &mut fallback_descriptors, &mut awaiting_render, &mut next_stream_id,
-                    &file_events_rx, &file_req_rx, &staging_dir,
-                    &mut virtual_failure_rx, &transfer, emitter,
-                );
-                // file_events + virtual_failure drain（保持原逻辑）
-                while let Ok(evt) = file_events_rx.try_recv() {
-                    crate::diag::note(&format!("file event from download thread"));
+                ClipCommand::ServeFileChunk(request) => {
+                    // Remote paste is pulling bytes of our advertised files.
+                    // The Cliprdr processor validated the index against the
+                    // advertised list already; serve from disk and submit.
+                    let result = outbound.serve(&request);
+                    match result {
+                        Ok(Some(response)) => {
+                            clip_op!(
+                                &mut active_stage,
+                        &mut fg,
+                                "cliprdr submit_file_contents",
+                                |cliprdr: &mut ironrdp_cliprdr::CliprdrClient| cliprdr
+                                    .submit_file_contents(ironrdp_core::IntoOwned::into_owned(response))
+                            );
+                        }
+                        Ok(None) => {}
+                        Err(reason) => {
+                            crate::diag::note(&format!("serve file chunk failed: {reason}"));
+                            let error = ironrdp_cliprdr::pdu::FileContentsResponse::new_error(request.stream_id);
+                            clip_op!(
+                                &mut active_stage,
+                        &mut fg,
+                                "cliprdr submit_file_contents(error)",
+                                |cliprdr: &mut ironrdp_cliprdr::CliprdrClient| cliprdr
+                                    .submit_file_contents(error)
+                            );
+                        }
+                    }
                 }
-                while let Ok(_fail) = virtual_failure_rx.try_recv() { /* 虚拟粘贴失败 — 已自动回退 */ }
-                // render_pull drain（保持原逻辑，虽然 sender 可能已经不存在）
-                while let Ok(()) = render_pull_rx.try_recv() { crate::diag::note("late render_pull — draining harmlessly"); }
+                ClipCommand::DownloadChunk(response) => {
+                    // A chunk of an in-flight download arrived; forward to the
+                    // download thread, which owns the staging state.
+                    let stream_id = response.stream_id();
+                    if virtual_bridge.respond(response.clone()) { continue; }
+                    // Virtual IDs occupy the upper half; late responses must
+                    // not leak into the fallback download state machine.
+                    if stream_id >= 0x80000000 { continue; }
+                    let _ = transfer.send(crate::clip_transfer::TransferCommand::Chunk {
+                        stream_id,
+                        response,
+                    });
+                }
             }
         }
+
+        while let Ok(failed_generation) = virtual_failure_rx.try_recv() {
+            if failed_generation != virtual_generation { continue; }
+            crate::diag::note(&format!("virtual read failed generation={failed_generation}; staging fallback"));
+            virtual_bridge.begin_generation(0, None);
+            #[cfg(windows)]
+            crate::clip_owner::cancel_virtual(failed_generation);
+            let mut entries = Vec::new();
+            for (index, descriptor) in fallback_descriptors.iter().enumerate() {
+                let id = next_stream_id;
+                next_stream_id = next_stream_id.wrapping_add(2).max(1);
+                entries.push((id, index as i32, descriptor.clone()));
+            }
+            let _ = transfer.send(crate::clip_transfer::TransferCommand::Download(entries));
+        }
+        while let Some(request) = virtual_bridge.next_request() {
+            crate::diag::note(&format!("virtual read generation={} stream={} index={} offset={} length={}", virtual_generation, request.stream_id, request.index, request.position, request.requested_size));
+            clip_op!(&mut active_stage, &mut fg, "cliprdr virtual file read", |cliprdr: &mut ironrdp_cliprdr::CliprdrClient| cliprdr.request_file_contents(request.clone()));
+        }
+
+        // Download-thread -> server pump: FileContentsRequests the thread
+        // generated (chunk ladder), sent through the Cliprdr processor so
+        // stream ids are tracked and capabilities re-checked.
+        while let Ok(request) = file_req_rx.try_recv() {
+            clip_op!(
+                &mut active_stage,
+                        &mut fg,
+                "cliprdr request_file_contents",
+                |cliprdr: &mut ironrdp_cliprdr::CliprdrClient| cliprdr
+                    .request_file_contents(request.clone())
+            );
+        }
+
+        // Deferred-render pull pump: the owner-thread callback (inside
+        // WM_RENDERFORMAT, i.e. the user just pasted) asks for the server
+        // pull here. We issue the paste request now; the resulting download
+        // routes its paths back through render_done when it completes.
+        while render_pull_rx.try_recv().is_ok() {
+            crate::diag::note("session loop: render pull requested -> initiate_paste");
+            awaiting_render = true;
+            let dynamic = params.remote_file_format.load(Ordering::Relaxed);
+            let format = ironrdp_cliprdr::pdu::ClipboardFormatId::new(if dynamic == 0 {
+                15
+            } else {
+                dynamic
+            });
+            clip_op!(
+                &mut active_stage,
+                        &mut fg,
+                "cliprdr initiate_paste(deferred)",
+                |cliprdr: &mut ironrdp_cliprdr::CliprdrClient| cliprdr.initiate_paste(format)
+            );
+        }
+
+        // Transfer-thread events -> UI status pump (rdp/clipboard), plus the
+        // clipboard publish, which runs HERE so every OS clipboard access
+        // stays on the session thread (the old cross-thread write raced the
+        // 300ms poll for the global clipboard lock and surfaced as
+        // "permission denied" on Windows).
+        while let Ok(event) = file_events_rx.try_recv() {
+            use crate::clip_transfer::TransferEvent;
+            if let TransferEvent::Publish { paths } = &event {
+                // The background pull completed: replace the delayed entry
+                // with the REAL HDROP. The render cache is primed
+                // (mark_background_published) so any later WM_RENDERFORMAT
+                // serves these files instead of an empty drop.
+                if awaiting_render {
+                    awaiting_render = false;
+                }
+                let joined = paths
+                    .iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                match crate::clip_files::set_local_file_list(paths) {
+                    Ok(()) => {
+                        suppress_publish_echo = Some(joined);
+                        publish_quiet_until = Some(Instant::now() + Duration::from_millis(1000));
+                        crate::clip_owner::mark_background_published(paths);
+                        crate::diag::note(&format!(
+                            "published {} staged file(s) to local clipboard",
+                            paths.len()
+                        ));
+                    }
+                    Err(error) => {
+                        crate::diag::note(&format!("publish CF_HDROP failed: {error}"));
+                    }
+                }
+            }
+            if let Some(emitter) = emitter {
+                let (state, detail) = match &event {
+                    TransferEvent::Started { files, bytes } => {
+                        ("started", serde_json::json!({ "files": files, "bytes": bytes }))
+                    }
+                    TransferEvent::Progress { bytes } => {
+                        ("progress", serde_json::json!({ "bytes": bytes }))
+                    }
+                    TransferEvent::Finished { files, bytes } => {
+                        ("finished", serde_json::json!({ "files": files, "bytes": bytes }))
+                    }
+                    TransferEvent::Failed { reason } => {
+                        ("failed", serde_json::json!({ "reason": reason }))
+                    }
+                    TransferEvent::Publish { paths } => {
+                        ("finished", serde_json::json!({ "files": paths.len(), "bytes": 0 }))
+                    }
+                };
+                let _ = emitter.event(
+                    "rdp/clipboard",
+                    serde_json::json!({
+                        "connectionId": params.connection_id,
+                        "direction": "download",
+                        "state": state,
+                        "detail": detail,
+                    }),
+                );
+            }
+        }
+
+        // Local clipboard: event-driven on Windows (WM_CLIPBOARDUPDATE, the
+        // same mechanism mstsc uses), timed poll elsewhere. Either way the
+        // clipboard is read exactly once per change, files first.
+        let clipboard_tick = clip_watch_rx
+            .try_recv()
+            .map(|event| match event {
+                crate::clip_watch::ClipboardEvent::Changed => true,
+                crate::clip_watch::ClipboardEvent::Failed(reason) => {
+                    crate::diag::note(&format!("clipboard watcher: {reason}; falling back to poll"));
+                    watcher_failed = true;
+                    true
+                }
+            })
+            .unwrap_or(false);
+        // Post-publish quiet window: right after we write CF_HDROP, hold off
+        // every clipboard access (watcher event or poll) for a moment.
+        // Explorer builds its right-click Paste menu by synchronously
+        // querying the clipboard owner; our watcher's OpenClipboard in that
+        // window made the menu item read as unavailable — Ctrl+V worked but
+        // right-click Paste did not. Yield the clipboard for ~1s after each
+        // publish so the user's paste gesture lands on a free clipboard.
+        let in_quiet_window = publish_quiet_until.map(|t| Instant::now() < t).unwrap_or(false);
+        if in_quiet_window {
+            // Drain watcher events without touching the clipboard so they
+            // do not pile up behind the window.
+            while clip_watch_rx.try_recv().is_ok() {}
+        }
+        // Windows has WM_CLIPBOARDUPDATE events, so the 300ms poll is only a
+        // fallback. Polling it always opened the clipboard twice a second on
+        // the input thread; with two sessions contending, the 5ms open retries
+        // stalled keystrokes.
+        let poll_interval = if cfg!(windows) && !watcher_failed {
+            Duration::from_secs(2)
+        } else {
+            Duration::from_millis(300)
+        };
+        if (clipboard_tick || watcher_failed || last_clip_poll.elapsed() >= poll_interval)
+            && !in_quiet_window
+        {
+            read_local_clipboard(
+                &mut clipboard,
+                &mut last_sent_text,
+                &mut last_poll_error,
+                &mut last_local_files,
+                &mut suppress_publish_echo,
+                &params.clip_tx,
+                &mut active_stage,
+                        &mut fg,
+            );
+            last_clip_poll = Instant::now();
+        }
+
+    } // select!
+    } // loop
+} // run_active_session_async
+
+/// Read the local clipboard once and advertise what we find: files first
+/// (a CF_HDROP clipboard also exposes a text projection that must never be
+/// advertised — it would overwrite the file announcement), then text.
+/// Called on every clipboard-change event, with the timed poll as fallback.
+#[allow(clippy::too_many_arguments)]
+fn read_local_clipboard(
+    clipboard: &mut Option<arboard::Clipboard>,
+    last_sent_text: &mut Option<String>,
+    last_poll_error: &mut Option<String>,
+    last_local_files: &mut Option<String>,
+    suppress_publish_echo: &mut Option<String>,
+    clip_tx: &std::sync::mpsc::SyncSender<crate::clipboard::ClipCommand>,
+    active_stage: &mut ironrdp_session::ActiveStage,
+    framed: &mut UpgradedFramed,
+) {
+    #[cfg(windows)]
+    if crate::clip_owner::offer_active() { return; }
+    if clipboard.is_none() {
+        *clipboard = arboard::Clipboard::new().ok();
+        if clipboard.is_none() {
+            crate::diag::note("local poll: arboard handle unavailable");
+        }
     }
-}    }
+    // File side FIRST (see doc comment above).
+    let holds_files = match crate::clip_files::read_local_file_list() {
+        Ok(Some(list)) => {
+            let joined = list
+                .roots
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("\n");
+            if suppress_publish_echo.as_deref() == Some(joined.as_str()) {
+                // Our own publish; treat as already advertised.
+                *last_local_files = Some(joined);
+            } else {
+                let _ = clip_tx.try_send(crate::clipboard::ClipCommand::AdvertiseLocalFiles(list.roots));
+            }
+            true
+        }
+        Ok(None) => {
+            // Clipboard moved on: the echo guard is now meaningless.
+            *suppress_publish_echo = None;
+            false
+        }
+        Err(_) => false,
+    };
+
+    if holds_files {
+        return; // never advertise the shell's text projection of file paths
+    }
+
+    // Text side: get_text errors are expected while the clipboard holds
+    // files/bitmap; log once per distinct error.
+    match clipboard.as_mut().map(|handle| handle.get_text()) {
+        Some(Ok(text)) => {
+            *last_poll_error = None;
+            if last_sent_text.as_deref() != Some(text.as_str()) {
+                crate::diag::note(&format!("local poll: text changed len={} -> advertise", text.len()));
+                *last_sent_text = Some(text);
+                clip_op!(
+                    active_stage,
+                    framed,
+                    "cliprdr advertise",
+                    |cliprdr: &mut ironrdp_cliprdr::CliprdrClient| cliprdr
+                        .initiate_copy(&crate::clipboard::supported_clipboard_formats())
+                );
+            }
+        }
+        Some(Err(error)) => {
+            // Clipboard holds non-text (files/bitmap): forget what we
+            // advertised so re-copying the SAME text afterwards still
+            // re-advertises.
+            *last_sent_text = None;
+            let message = error.to_string();
+            if last_poll_error.as_deref() != Some(message.as_str()) {
+                *last_poll_error = Some(message.clone());
+                crate::diag::note(&format!("local poll: get_text error: {message}"));
+            }
+        }
+        None => {}
+    }
 }
 
 fn drive_response_frames(

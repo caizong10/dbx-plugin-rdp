@@ -37,6 +37,8 @@ ironrdp-core = "0.3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-util", "sync", "time", "mpsc", "rt", "blocking"] }
 arboard = { version = "3.7", default-features = false }
 rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
+tokio-rustls = "0.26"
+rustls-pemfile = "2"
 x509-cert = "0.2"
 sha2 = "0.10"
 tracing = "0.1"
