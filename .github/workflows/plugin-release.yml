@@ -19,6 +19,7 @@ on:
     branches:
       - main
       - file-clipboard
+      - perf/v0.4-ultra
     tags:
       - "v*"
   workflow_dispatch:
