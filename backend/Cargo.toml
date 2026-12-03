@@ -16,20 +16,24 @@ dbx-plugin-sdk = { path = "vendor/dbx-plugin-sdk" }
 serde_json = "1"
 
 # IronRDP stack (Devolutions, pure Rust RDP).
-# Bumped from 0.10/0.11/0.9/0.7 in perf/v0.4-ultra to match ironrdp-tokio 0.12.
-# If upstream API breaking changes surface on CI, revert and use
-# tokio::spawn_blocking as a softer F1 path instead of ironrdp-async.
+# Full 0.12 track bumped 2026-12-03 in perf/v0.4-ultra (P3).
+# Blocking API still used by rdp.rs; tokio/ironrdp-tokio are present for the
+# upcoming async select! main-loop rewrite (F1 — kill the 5ms poll timeout).
 ironrdp-connector = "0.12"
 ironrdp-session = "0.12"
+ironrdp-blocking = "0.12"
 ironrdp-tokio = "0.12"
+ironrdp-async = "0.12"
 ironrdp-graphics = "0.10"
 ironrdp-cliprdr = "0.8"
-ironrdp-pdu = { version = "0.10", features = ["std"] }
+ironrdp-pdu = { version = "0.11", features = ["std"] }
 ironrdp-dvc = "0.9"
-ironrdp-svc = "0.9"
+ironrdp-svc = "0.10"
 ironrdp-displaycontrol = "0.9"
 ironrdp-core = "0.3"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-util", "sync", "time", "mpsc"] }
+# tokio for upcoming async select! loop; enables spawn_blocking + select!
+# plus mpsc/sync/time primitives that the new loop needs.
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-util", "sync", "time", "mpsc", "rt"] }
 arboard = { version = "3.7", default-features = false }
 rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
 x509-cert = "0.2"
