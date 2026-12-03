@@ -31,9 +31,10 @@ ironrdp-dvc = "0.9"
 ironrdp-svc = "0.10"
 ironrdp-displaycontrol = "0.9"
 ironrdp-core = "0.3"
-# tokio for upcoming async select! loop; enables spawn_blocking + select!
-# plus mpsc/sync/time primitives that the new loop needs.
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-util", "sync", "time", "mpsc", "rt"] }
+# tokio for async select! main loop (F1 — kill the poll timeout).
+# blocking lets spawn_blocking wrap the ironrdp_blocking Framed calls so
+# we don't need to convert framed to async io types.
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-util", "sync", "time", "mpsc", "rt", "blocking"] }
 arboard = { version = "3.7", default-features = false }
 rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
 x509-cert = "0.2"
