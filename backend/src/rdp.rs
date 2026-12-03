@@ -78,13 +78,7 @@ struct SessionParams {
     file_retry_attempt: Arc<AtomicU32>,
 }
 
-// P3c: tokio async framed（全程 async connector + async session loop）。
-// 注意：ironrdp_tokio::Framed 需要 S: StreamWrapper，tokio_rustls::TlsStream
-// 不直接实现 —— 必须包一层 ironrdp_tokio::TokioStream<S>。
-// 不再用 Arc<Mutex> —— tokio::select! 单线程执行，framed 不会被并发访问。
-type UpgradedFramed = ironrdp_tokio::Framed<
-    ironrdp_tokio::TokioStream<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>,
->;
+type UpgradedFramed = ironrdp_blocking::Framed<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>;
 
 /// (info, framed, connection_result) after a successful handshake.
 type Opened = (SessionInfo, UpgradedFramed, ironrdp_connector::ConnectionResult);
@@ -141,14 +135,8 @@ impl ConnectEngine for IronRdpEngine {
         });
 
         let emitter = emitter.cloned();
-        // P3c: 临时 tokio runtime 跑 async open_session
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_time()
-            .enable_io()
-            .build()
-            .expect("open_session tokio runtime");
-        let (info, framed, result) = rt.block_on(open_session_async(&params, emitter.as_ref()))?;
+        // First handshake is synchronous so failures surface to the host.
+        let (info, framed, result) = open_session(&params, emitter.as_ref())?;
         let peer_addr = info.dial_host.clone() + ":" + &info.dial_port.to_string();
 
         let (shutdown_tx, shutdown_rx) = mpsc::channel::<()>();
@@ -171,14 +159,11 @@ impl ConnectEngine for IronRdpEngine {
     }
 }
 
-// P3c: async open_session — TCP/TLS/CredSSP/connector 全程 tokio async。
-// 连接阶段 shutdown 能立即响应（select! 其他分支同时等），
-// 不再被 TCP/TLS/connect_timeout 阻塞。
-async fn open_session_async(
+fn open_session(
     params: &Arc<SessionParams>,
     emitter: Option<&PluginEmitter>,
 ) -> Result<Opened, ConnectFailure> {
-    use ironrdp_tokio::{connect_begin, connect_finalize, mark_as_upgraded};
+    use ironrdp_blocking::{connect_begin, connect_finalize, mark_as_upgraded, Framed as BlockingFramed};
 
     let width = params.width.load(Ordering::Relaxed);
     let height = params.height.load(Ordering::Relaxed);
@@ -191,20 +176,19 @@ async fn open_session_async(
         .ok_or_else(|| ConnectFailure("Endpoint did not resolve to an address".to_string()))?;
     let peer_addr = addr.to_string();
 
-    // P3c: tokio async TCP connect — 10s timeout
-    let tcp = tokio::net::TcpStream::connect_timeout(&addr, Duration::from_secs(10))
-        .await
+    let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(10))
         .map_err(|e| ConnectFailure(format!("TCP connect to {peer_addr} failed: {e}")))?;
+    // Interactive input must never wait for Nagle to coalesce small packets.
     let _ = tcp.set_nodelay(true);
+    // Bound every handshake read (X.224, TLS, CredSSP) so a half-open peer
+    // cannot pin the background handshake thread forever. run_active_session
+    // replaces this with its own short poll timeout after the upgrade.
+    let _ = tcp.set_read_timeout(Some(Duration::from_secs(15)));
     let client_addr = tcp
         .local_addr()
         .map_err(|e| ConnectFailure(format!("Local address unavailable: {e}")))?;
 
-    // P3c: tokio::net::TcpStream 也不直接实现 StreamWrapper —— 包 TokioStream
-    let tcp_clone = tcp
-        .try_clone()
-        .map_err(|e| ConnectFailure(format!("TcpStream clone failed: {e}")))?;
-    let mut framed = ironrdp_tokio::Framed::new(ironrdp_tokio::TokioStream::new(tcp_clone));
+    let mut framed = BlockingFramed::new(tcp.try_clone().map_err(|e| ConnectFailure(e.to_string()))?);
     let config = build_config(
         params.username.clone(),
         params.password.clone(),
@@ -230,15 +214,11 @@ async fn open_session_async(
             Arc::clone(&params.file_retry_attempt),
         ),
     )));
-    // P3c: async connect_begin — X224/TPKT handshake
     let should_upgrade = connect_begin(&mut framed, &mut connector)
-        .await
         .map_err(|e| ConnectFailure(format!("RDP connect sequence failed: {e}")))?;
 
-    // P3c: tokio Framed::into_inner_no_leftover() → TokioStream → TcpStream
-    let initial_stream = framed.into_inner_no_leftover().into_inner();
-    let (tls_stream, server_public_key, fingerprint) = tls_upgrade_async(initial_stream, &params.dial_host)
-        .await?;
+    let initial_stream = framed.into_inner_no_leftover();
+    let (tls_stream, server_public_key, fingerprint) = tls_upgrade(initial_stream, &params.dial_host)?;
     let fingerprint_display = endpoint::format_fingerprint(&fingerprint);
 
     let mut pins = PinStore::default_location();
@@ -290,13 +270,10 @@ async fn open_session_async(
         }
     }
 
-    // P3c: ironrdp_tokio 版本
     let upgraded = mark_as_upgraded(should_upgrade, &mut connector);
-    // P3c: tls_stream 也需要 TokioStream 包装才能进 ironrdp_tokio::Framed
-    let mut upgraded_framed = ironrdp_tokio::Framed::new(ironrdp_tokio::TokioStream::new(tls_stream));
+    let mut upgraded_framed = BlockingFramed::new(tls_stream);
     let mut network_client = OfflineKdcNetworkClient;
     let server_name = ironrdp_connector::ServerName::new(params.dial_host.clone());
-    // P3c: async connect_finalize — 返回 ConnectionOutcome，用 into_connected() 拿到 ConnectionResult
     let connection_result = connect_finalize(
         upgraded,
         connector,
@@ -306,10 +283,7 @@ async fn open_session_async(
         server_public_key,
         None,
     )
-    .await
-    .map_err(|e| ConnectFailure(describe_negotiation_failure(&e)))?
-    .into_connected()
-    .map_err(|_| ConnectFailure("Server redirected the connection".to_string()))?;
+    .map_err(|e| ConnectFailure(describe_negotiation_failure(&e)))?;
 
     // IronRDP 0.10 exposes the requested depth in Config/BitmapConfig, while
     // ConnectionResult exposes negotiated desktop dimensions and compression,
@@ -415,7 +389,7 @@ macro_rules! clip_op {
                 match stage.process_svc_processor_messages(messages) {
                     Ok(frame) => {
                         crate::diag::note(&format!("{}: wrote {} byte(s) to channel", $label, frame.len()));
-                        let _ = $framed.write_all(&frame).await;
+                        let _ = $framed.write_all(&frame);
                     }
                     Err(error) => {
                         crate::diag::note(&format!("{}: encode failed: {error}", $label));
@@ -503,8 +477,7 @@ fn session_supervisor(
                     user_initiated = false;
                     std::thread::sleep(backoff);
                     backoff = (backoff * 2).min(Duration::from_secs(30));
-                    // P3c: async open_session（session_supervisor 里已有 tokio runtime）
-                    match rt.block_on(open_session_async(&params, emitter.as_ref())) {
+                    match open_session(&params, emitter.as_ref()) {
                         Ok((_, new_framed, new_result)) => {
                             backoff = Duration::from_millis(500);
                             attempt = 0;
@@ -552,10 +525,10 @@ fn session_supervisor(
             async move { let _ = sd_async_tx.send(std_sd.recv().await.ok_or(())).await; }
         });
 
-        // P3c: framed 直接传入（tokio select! 单线程，不需要 Arc<Mutex>）
+        let framed_async = std::sync::Arc::new(std::sync::Mutex::new(framed));
         let reason = rt.block_on(run_active_session_async(
             &params,
-            framed,
+            framed_async,
             result,
             emitter.as_ref(),
             cmd_async_rx,
@@ -824,7 +797,7 @@ fn emit_status(emitter: &Option<PluginEmitter>, params: &SessionParams, state: &
 
 async fn run_active_session_async(
     params: &Arc<SessionParams>,
-    framed: UpgradedFramed,
+    framed: std::sync::Arc<std::sync::Mutex<UpgradedFramed>>,
     connection_result: ironrdp_connector::ConnectionResult,
     emitter: Option<&PluginEmitter>,
     mut commands: tokio::sync::mpsc::Receiver<SessionCommand>,
@@ -842,7 +815,9 @@ async fn run_active_session_async(
         connection_result.static_channels.channel_ids().count()
     ));
 
-    // P3c: tokio async framed — 不需要 set_read_timeout，用 tokio::timeout 在外层包
+    let (stream, _leftover) = framed.lock().unwrap().get_inner_mut();
+    // 1ms read_timeout — P3a 改的：最坏输入延迟从 5ms → 1ms
+    let _ = stream.sock.set_read_timeout(Some(Duration::from_millis(1)));
 
     let mut image: std::sync::Arc<std::sync::RwLock<ironrdp_session::image::DecodedImage>> =
         std::sync::Arc::new(std::sync::RwLock::new(ironrdp_session::image::DecodedImage::new(
@@ -977,9 +952,12 @@ async fn run_active_session_async(
             return SessionEnd::ApplySize;
         }
 
-        // P3c: tokio async framed — 不需要 spawn_blocking 包装了。
-        // 用 tokio::timeout 做 1ms poll（等价于之前 blocking 版的 set_read_timeout）。
-        let read_pdu_future = tokio::time::timeout(Duration::from_millis(1), framed.read_pdu());
+        // spawn_blocking 发起 read_pdu — 1ms timeout 让它几乎立即返回，
+        // 但 spawn_blocking 让 select! 主线程在它返回前能先处理 shutdown/commands。
+        let read_pdu_future = tokio::task::spawn_blocking({
+            let f = framed.clone();
+            move || f.lock().unwrap().read_pdu()
+        });
 
         tokio::select! {
             // ---- 1) shutdown：用户点了断开 ----
@@ -1009,7 +987,7 @@ async fn run_active_session_async(
             }
             match &batch[index] {
                 SessionCommand::Input(kind) => {
-
+                    let mut fg = framed.lock().unwrap();
                     if let crate::frame::InputKind::PullFiles = kind {
                         // Workbench "pull remote files" button: re-run the
                         // deferred arm + background pull. A folder copy whose
@@ -1030,7 +1008,7 @@ async fn run_active_session_async(
                         });
                         clip_op!(
                             &mut active_stage,
-                            &mut framed,
+                            &mut fg,
                             "cliprdr initiate_paste(pull button)",
                             |cliprdr: &mut ironrdp_cliprdr::CliprdrClient| cliprdr.initiate_paste(format)
                         );
@@ -1038,7 +1016,7 @@ async fn run_active_session_async(
                     if let Some(events) = input_to_fastpath(kind) {
                         match active_stage.process_fastpath_input(&mut **image.write().unwrap(), &events) {
                             Ok(outputs) => {
-                                if let Err(error) = drive_response_frames(&mut framed, outputs).await {
+                                if let Err(error) = drive_response_frames(&mut fg, outputs) {
                                     return SessionEnd::Lost(error);
                                 }
                             }
@@ -1063,7 +1041,7 @@ async fn run_active_session_async(
                     match active_stage.encode_resize(u32::from(width), u32::from(height), None, None) {
                         Some(Ok(frames)) => {
                             params.resize_pending.store(1, Ordering::Relaxed);
-
+                            let mut fg = framed.lock().unwrap();
                             if let Err(e) = fg.write_all(&frames) {
                                 return SessionEnd::Lost(format!("resize write: {e}"));
                             }
@@ -1116,7 +1094,7 @@ async fn run_active_session_async(
                     }
                     match active_stage.encode_resize(u32::from(*width), u32::from(*height), None, None) {
                         Some(Ok(frames)) => {
-
+                            let mut fg = framed.lock().unwrap();
                             if let Err(error) = fg.write_all(&frames) {
                                 return SessionEnd::Lost(format!("resize write: {error}"));
                             }
@@ -1135,9 +1113,13 @@ async fn run_active_session_async(
 
         // ---- 3) read_pdu：IronRDP 解码 → process → GraphicsUpdate 立即编码 push ----
             pdu_res = read_pdu_future => {
-                // tokio::time::timeout 返回 Result<Result<(action, payload), io::Error>, Elapsed>
-                match pdu_res {
-                    Ok(Ok((action, payload))) => {
+                // spawn_blocking 返回 Result<Result<(action, payload), Error>, JoinError>
+                let Ok(inner) = pdu_res else {
+                    return SessionEnd::Lost("read_pdu spawn_blocking panicked".to_string());
+                };
+                match inner {
+                    Ok((action, payload)) => {
+                        let mut fg = framed.lock().unwrap();
                         if let (Some(want), ironrdp_pdu::Action::X224) = (cliprdr_channel_id, action) {
                             if let Ok(ctx) = ironrdp_pdu::mcs::decode_send_data_indication(&payload) {
                                 if ctx.channel_id == want { crate::clip_dump::dump_svc_chunk(ctx.user_data); }
@@ -1155,7 +1137,7 @@ async fn run_active_session_async(
                                             }
                                         }
                                         ActiveStageOutput::ResponseFrame(frame) => {
-                                            if let Err(e) = framed.write_all(&frame).await { return SessionEnd::Lost(format!("write failed: {e}")); }
+                                            if let Err(e) = fg.write_all(&frame) { return SessionEnd::Lost(format!("write failed: {e}")); }
                                         }
                                         ActiveStageOutput::Terminate(reason) => {
                                             tracing::info!("RDP session terminated: {reason:?}");
@@ -1163,8 +1145,11 @@ async fn run_active_session_async(
                                         }
                                         ActiveStageOutput::DeactivateAll => {
                                             tracing::info!("Deactivation-Reactivation sequence started");
-                                            // P3c: tokio async 不需要 set_read_timeout 了
-                                            let activation = run_activation_sequence(&mut framed, &activation_factory).await;
+                                            let _ = fg.get_inner_mut().0.sock.set_read_timeout(Some(Duration::from_secs(8)));
+                                            drop(fg);
+                                            let mut fg = framed.lock().unwrap();
+                                            let activation = run_activation_sequence(&mut fg, &activation_factory);
+                                            let _ = fg.get_inner_mut().0.sock.set_read_timeout(Some(Duration::from_millis(1)));
                                             match activation {
                                                 Ok(desktop) => {
                                                     image = std::sync::Arc::new(std::sync::RwLock::new(ironrdp_session::image::DecodedImage::new(PixelFormat::RgbA32, desktop.0, desktop.1)));
@@ -1187,20 +1172,19 @@ async fn run_active_session_async(
                             Err(error) => return SessionEnd::Lost(format!("session processing: {error}")),
                         }
                     }
-                    Ok(Err(e)) => {
-                        // read_pdu 返回 IO 错误 — async 版没有 WouldBlock，只有真正的错误
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => {
+                        // 1ms timeout — 没有新 PDU，正常返回
+                    }
+                    Err(e) => {
+                        let _ = shutdown.try_recv(); // 已在 select! 第一路处理过
                         return SessionEnd::Lost(format!("read failed: {e}"));
                     }
-                    Err(_elapsed) => {
-                        // 1ms timeout — 没有新 PDU，正常返回（相当于 blocking 版的 WouldBlock）
-                    }
-                }
                 }
             }
 
             // ---- 4) clipboard 本地轮询：每秒一次 + 批量 drain clip/file/transfer ----
             _ = clipboard_interval.tick() => {
-
+                let mut fg = framed.lock().unwrap();
         // pushes immediately above. Queue backpressure is handled inside
         // `emit_dirty_rect` (drop tiles when the session queue is temporarily
         // full).
@@ -1231,7 +1215,7 @@ async fn run_active_session_async(
                         &mut suppress_publish_echo,
                         &params.clip_tx,
                         &mut active_stage,
-                        &mut framed,
+                        &mut fg,
                     );
                 }
                 ClipCommand::SendFormatListResponse => {
@@ -1247,7 +1231,7 @@ async fn run_active_session_async(
                     }
                     clip_op!(
                         &mut active_stage,
-                        &mut framed,
+                        &mut fg,
                         "cliprdr initiate_copy",
                         |cliprdr: &mut ironrdp_cliprdr::CliprdrClient| cliprdr
                             .initiate_copy(&crate::clipboard::supported_clipboard_formats())
@@ -1273,7 +1257,7 @@ async fn run_active_session_async(
                     };
                     clip_op!(
                         &mut active_stage,
-                        &mut framed,
+                        &mut fg,
                         "cliprdr submit_format_data",
                         |cliprdr: &mut ironrdp_cliprdr::CliprdrClient| cliprdr
                             .submit_format_data(ironrdp_core::IntoOwned::into_owned(response))
@@ -1295,7 +1279,7 @@ async fn run_active_session_async(
                     crate::diag::note(&format!("refusing format #{format_id}"));
                     clip_op!(
                         &mut active_stage,
-                        &mut framed,
+                        &mut fg,
                         "cliprdr submit_format_data(refuse)",
                         |cliprdr: &mut ironrdp_cliprdr::CliprdrClient| cliprdr
                             .submit_format_data(ironrdp_cliprdr::pdu::OwnedFormatDataResponse::new_error())
@@ -1341,7 +1325,7 @@ async fn run_active_session_async(
                         ));
                         clip_op!(
                             &mut active_stage,
-                        &mut framed,
+                        &mut fg,
                             "cliprdr initiate_paste(background)",
                             |cliprdr: &mut ironrdp_cliprdr::CliprdrClient| cliprdr.initiate_paste(format)
                         );
@@ -1359,7 +1343,7 @@ async fn run_active_session_async(
                     });
                     clip_op!(
                         &mut active_stage,
-                        &mut framed,
+                        &mut fg,
                         "cliprdr initiate_paste",
                         |cliprdr: &mut ironrdp_cliprdr::CliprdrClient| cliprdr.initiate_paste(format)
                     );
@@ -1391,7 +1375,7 @@ async fn run_active_session_async(
                         ));
                         clip_op!(
                             &mut active_stage,
-                        &mut framed,
+                        &mut fg,
                             "cliprdr initiate_paste(retry)",
                             |cliprdr: &mut ironrdp_cliprdr::CliprdrClient| cliprdr.initiate_paste(
                                 ironrdp_cliprdr::pdu::ClipboardFormatId::new(format_id)
@@ -1425,7 +1409,7 @@ async fn run_active_session_async(
                     let format = ironrdp_cliprdr::pdu::ClipboardFormatId::new(format_id);
                     clip_op!(
                         &mut active_stage,
-                        &mut framed,
+                        &mut fg,
                         "cliprdr initiate_paste(files)",
                         |cliprdr: &mut ironrdp_cliprdr::CliprdrClient| cliprdr.initiate_paste(format)
                     );
@@ -1493,7 +1477,7 @@ async fn run_active_session_async(
                                 last_local_files = Some(joined);
                                 clip_op!(
                                     &mut active_stage,
-                        &mut framed,
+                        &mut fg,
                                     "cliprdr initiate_file_copy",
                                     |cliprdr: &mut ironrdp_cliprdr::CliprdrClient| cliprdr
                                         .initiate_file_copy(descriptors.clone())
@@ -1515,7 +1499,7 @@ async fn run_active_session_async(
                         Ok(Some(response)) => {
                             clip_op!(
                                 &mut active_stage,
-                        &mut framed,
+                        &mut fg,
                                 "cliprdr submit_file_contents",
                                 |cliprdr: &mut ironrdp_cliprdr::CliprdrClient| cliprdr
                                     .submit_file_contents(ironrdp_core::IntoOwned::into_owned(response))
@@ -1527,7 +1511,7 @@ async fn run_active_session_async(
                             let error = ironrdp_cliprdr::pdu::FileContentsResponse::new_error(request.stream_id);
                             clip_op!(
                                 &mut active_stage,
-                        &mut framed,
+                        &mut fg,
                                 "cliprdr submit_file_contents(error)",
                                 |cliprdr: &mut ironrdp_cliprdr::CliprdrClient| cliprdr
                                     .submit_file_contents(error)
@@ -1567,7 +1551,7 @@ async fn run_active_session_async(
         }
         while let Some(request) = virtual_bridge.next_request() {
             crate::diag::note(&format!("virtual read generation={} stream={} index={} offset={} length={}", virtual_generation, request.stream_id, request.index, request.position, request.requested_size));
-            clip_op!(&mut active_stage, &mut framed, "cliprdr virtual file read", |cliprdr: &mut ironrdp_cliprdr::CliprdrClient| cliprdr.request_file_contents(request.clone()));
+            clip_op!(&mut active_stage, &mut fg, "cliprdr virtual file read", |cliprdr: &mut ironrdp_cliprdr::CliprdrClient| cliprdr.request_file_contents(request.clone()));
         }
 
         // Download-thread -> server pump: FileContentsRequests the thread
@@ -1576,7 +1560,7 @@ async fn run_active_session_async(
         while let Ok(request) = file_req_rx.try_recv() {
             clip_op!(
                 &mut active_stage,
-                        &mut framed,
+                        &mut fg,
                 "cliprdr request_file_contents",
                 |cliprdr: &mut ironrdp_cliprdr::CliprdrClient| cliprdr
                     .request_file_contents(request.clone())
@@ -1598,7 +1582,7 @@ async fn run_active_session_async(
             });
             clip_op!(
                 &mut active_stage,
-                        &mut framed,
+                        &mut fg,
                 "cliprdr initiate_paste(deferred)",
                 |cliprdr: &mut ironrdp_cliprdr::CliprdrClient| cliprdr.initiate_paste(format)
             );
@@ -1809,15 +1793,14 @@ fn read_local_clipboard(
     }
 }
 
-// P3c: async drive_response_frames
-async fn drive_response_frames(
+fn drive_response_frames(
     framed: &mut UpgradedFramed,
     outputs: Vec<ironrdp_session::ActiveStageOutput>,
 ) -> Result<(), String> {
     use ironrdp_session::ActiveStageOutput;
     for output in outputs {
         if let ActiveStageOutput::ResponseFrame(frame) = output {
-            framed.write_all(&frame).await.map_err(|e| e.to_string())?;
+            framed.write_all(&frame).map_err(|e| e.to_string())?;
         }
     }
     Ok(())
@@ -1825,8 +1808,7 @@ async fn drive_response_frames(
 
 /// Drive a Deactivation-Reactivation Sequence (MS-RDPBCGR 1.4.3) to completion
 /// and return the confirmed desktop size.
-// P3c: async run_activation_sequence
-async fn run_activation_sequence(
+fn run_activation_sequence(
     framed: &mut UpgradedFramed,
     factory: &ironrdp_connector::connection_activation::ConnectionActivationFactory,
 ) -> Result<(u16, u16), String> {
@@ -1839,7 +1821,6 @@ async fn run_activation_sequence(
         let written = if let Some(hint) = activation.next_pdu_hint() {
             let pdu = framed
                 .read_by_hint(hint)
-                .await
                 .map_err(|e| format!("reactivation read: {e}"))?;
             activation
                 .step(&pdu, &mut buf)
@@ -1852,7 +1833,6 @@ async fn run_activation_sequence(
         if let Some(size) = written.size() {
             framed
                 .write_all(&buf[..size])
-                .await
                 .map_err(|e| format!("reactivation write: {e}"))?;
         }
         if let ConnectionActivationState::Finalized { desktop_size, .. } = activation.connection_activation_state() {
@@ -2057,43 +2037,6 @@ fn build_config(
         pointer_software_rendering: false,
         multitransport_flags: None,
     }
-}
-
-// P3c: tokio-rustls async TLS upgrade。跟原来 tls_upgrade 同一 fingerprint
-// + public_key 计算逻辑，但 TLS handshake 是 async 的，不阻塞 tokio runtime。
-async fn tls_upgrade_async(
-    stream: tokio::net::TcpStream,
-    server_name: &str,
-) -> Result<(tokio_rustls::client::TlsStream<tokio::net::TcpStream>, Vec<u8>, [u8; 32]), ConnectFailure> {
-    use sha2::Digest as _;
-
-    let mut config = rustls::ClientConfig::builder()
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(AcceptAnyVerifier))
-        .with_no_client_auth();
-    config.resumption = rustls::client::Resumption::disabled();
-    let config = Arc::new(config);
-
-    let name = rustls::pki_types::ServerName::try_from(server_name.to_string())
-        .map_err(|e| ConnectFailure(format!("Endpoint name is not a valid TLS server name: {e}")))?;
-
-    let connector = tokio_rustls::TlsConnector::from(config);
-    let mut tls = connector
-        .connect(name, stream)
-        .await
-        .map_err(|e| ConnectFailure(format!("TLS handshake failed: {e}")))?;
-
-    // tokio-rustls TlsStream 的 peer_certificates 在 ref().1 上
-    let cert_der = tls
-        .get_ref()
-        .1
-        .peer_certificates()
-        .and_then(|certs| certs.first().map(|cert| cert.as_ref().to_vec()))
-        .ok_or_else(|| ConnectFailure("TLS handshake returned no server certificate".to_string()))?;
-
-    let fingerprint: [u8; 32] = sha2::Sha256::digest(&cert_der).into();
-    let server_public_key = extract_public_key(&cert_der)?;
-    Ok((tls, server_public_key, fingerprint))
 }
 
 fn tls_upgrade(

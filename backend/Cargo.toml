@@ -16,31 +16,27 @@ dbx-plugin-sdk = { path = "vendor/dbx-plugin-sdk" }
 serde_json = "1"
 
 # IronRDP stack (Devolutions, pure Rust RDP).
-# Full 0.12 track bumped 2026-12-03 in perf/v0.4-ultra (P3).
-# Blocking API still used by rdp.rs; tokio/ironrdp-tokio are present for the
-# upcoming async select! main-loop rewrite (F1 — kill the 5ms poll timeout).
-ironrdp-connector = "0.12"
-ironrdp-session = "0.12"
-ironrdp-blocking = "0.12"
-ironrdp-tokio = "0.12"
-ironrdp-async = "0.12"
-ironrdp-graphics = "0.10"
-ironrdp-cliprdr = "0.8"
-ironrdp-pdu = { version = "0.11", features = ["std"] }
-ironrdp-dvc = "0.9"
-ironrdp-svc = "0.10"
-ironrdp-displaycontrol = "0.9"
-ironrdp-core = "0.3"
-# tokio for async select! main loop (F1 — kill the poll timeout).
-# blocking lets spawn_blocking wrap the ironrdp_blocking Framed calls so
-# we don't need to convert framed to async io types.
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-util", "sync", "time", "mpsc", "rt", "blocking"] }
-arboard = { version = "3.7", default-features = false }
+# Versions verified against crates.io 2026-12-03.
+# Note: ironrdp-tokio/ironrdp-async 0.12 require connector 0.12 + pdu 0.10,
+# but session 0.12 does not exist yet (latest 0.11). P3c async connector
+# upgrade deferred until the track is coherent. P0/P2/P3a/P3b keep shipping.
+ironrdp-connector = "0.10"
+ironrdp-session = "0.11"
+ironrdp-blocking = "0.10"
+ironrdp-graphics = "0.9"
+ironrdp-displaycontrol = "0.8"
+ironrdp-dvc = "0.8"
+ironrdp-core = "0.2"
+ironrdp-cliprdr = "0.7"
+ironrdp-svc = "0.8"
+ironrdp-pdu = { version = "0.9", features = ["std"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
-tokio-rustls = "0.26"
-rustls-pemfile = "2"
 x509-cert = "0.2"
 sha2 = "0.10"
+# tokio for P3b: spawn_blocking wraps ironrdp_blocking Framed calls so
+# the select! main loop can race shutdown/commands/clipboard against read_pdu.
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-util", "sync", "time", "mpsc", "rt", "blocking"] }
+arboard = { version = "3.7", default-features = false }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
